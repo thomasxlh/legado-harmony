@@ -1019,6 +1019,7 @@ export struct ReadBookPage {
   readerSettingsReloadSerial: number = 0;
   returningFromReaderReplaceRules: boolean = false;
   openedWithShelfAnimation: boolean = false;
+  autoReadAloudPending: boolean = false;
   readerScreenTimeoutTimerId: number = -1;
   readerScreenTimeoutSerial: number = 0;
   readerScreenOrientationSerial: number = 0;
@@ -1081,6 +1082,7 @@ export struct ReadBookPage {
     this.openedWithShelfAnimation = !!params && params['shelfBookOpening'] === 'true';
     this.openedFromShortcut = !!params && params['shortcutEntry'] === 'true';
     this.shortcutReplacedPreviousPage = !!params && params['shortcutReplace'] === 'true';
+    this.autoReadAloudPending = !!params && params['autoReadAloud'] === 'true';
     if (params && params['bookUrl']) {
       this.bookUrl = params['bookUrl'];
       ReaderOpenTrace.beginIfNeeded(this.bookUrl);

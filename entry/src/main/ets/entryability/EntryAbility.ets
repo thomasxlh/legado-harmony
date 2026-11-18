@@ -602,7 +602,7 @@ export default class EntryAbility extends UIAbility {
     if (action === OPEN_BOOK_SHORTCUT_ACTION) {
       const bookUrl = params['bookUrl'];
       if (bookUrl) {
-        RecentReadShortcut.requestBook(bookUrl);
+        RecentReadShortcut.requestBook(bookUrl, params['autoReadAloud'] === 'true');
       }
     }
     return '';
@@ -788,6 +788,10 @@ export default class EntryAbility extends UIAbility {
     const shortcutAction = parameters['shortcutAction'];
     if (typeof shortcutAction === 'string') {
       result['shortcutAction'] = shortcutAction;
+    }
+    const autoReadAloud = parameters['autoReadAloud'];
+    if (typeof autoReadAloud === 'string') {
+      result['autoReadAloud'] = autoReadAloud;
     }
     const bookUrl = parameters['bookUrl'];
     if (typeof bookUrl === 'string') {

@@ -1134,6 +1134,16 @@ export function finishReaderInitialOpening(page: ReadBookPage): void {
         console.warn('镜像页首屏对齐后台朗读实时位置失败:', error);
       });
     }
+    // 端侧智能体（小艺 A2A）以 autoReadAloud 打开的书籍：首屏正文分页就绪后从上次位置自动开始朗读。
+    // 只消费一次；镜像后台朗读会话时交由镜像同步接管，不重复起播。
+    if (page.autoReadAloudPending) {
+      page.autoReadAloudPending = false;
+      if (!page.isMirroringActiveTtsForCurrentBook() && page.content) {
+        page.startTtsReadingFromCurrentPosition(true).catch((error: Error) => {
+          console.warn('智能体自动朗读启动失败:', error);
+        });
+      }
+    }
     page.readerInitialOpening = false;
     AppStorage.setOrCreate<boolean>('shelfReaderDirectTransition', false);
 }

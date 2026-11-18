@@ -25,6 +25,10 @@
       "value": "显示最近阅读书籍并快速继续阅读"
     },
     {
+      "name": "reader_agent_desc",
+      "value": "轻观如是端侧阅读智能体，支持继续阅读、朗读与进度查询"
+    },
+    {
       "name": "bookshelf",
       "value": "书架"
     },

@@ -134,6 +134,19 @@
             "resource": "$profile:form_config"
           }
         ]
+      },
+      {
+        "name": "ReaderAgentAbility",
+        "srcEntry": "./ets/agentextability/ReaderAgentAbility.ets",
+        "description": "$string:reader_agent_desc",
+        "type": "agent",
+        "exported": true,
+        "metadata": [
+          {
+            "name": "ohos.extension.agent",
+            "resource": "$profile:agent_config"
+          }
+        ]
       }
     ]
   }

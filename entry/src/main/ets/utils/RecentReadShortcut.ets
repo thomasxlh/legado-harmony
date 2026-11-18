@@ -12,10 +12,12 @@ class RecentReadRouteParams {
   bookUrl: string = '';
   shortcutEntry: string = 'true';
   shortcutReplace: string = 'false';
+  autoReadAloud: string = 'false';
 
-  constructor(bookUrl: string, replace: boolean = false) {
+  constructor(bookUrl: string, replace: boolean = false, autoReadAloud: boolean = false) {
     this.bookUrl = bookUrl;
     this.shortcutReplace = replace ? 'true' : 'false';
+    this.autoReadAloud = autoReadAloud ? 'true' : 'false';
   }
 }
 
@@ -38,35 +40,40 @@ export class RecentReadShortcut {
   static request(): void {
     AppStorage.setOrCreate('launchShortcutAction', RECENT_READ_SHORTCUT_ACTION);
     AppStorage.setOrCreate('launchShortcutBookUrl', '');
+    AppStorage.setOrCreate('launchShortcutAutoReadAloud', 'false');
     AppStorage.setOrCreate('launchShortcutNonce', Date.now());
   }
 
-  static requestBook(bookUrl: string): void {
+  static requestBook(bookUrl: string, autoReadAloud: boolean = false): void {
     AppStorage.setOrCreate('launchShortcutAction', OPEN_BOOK_SHORTCUT_ACTION);
     AppStorage.setOrCreate('launchShortcutBookUrl', bookUrl);
+    AppStorage.setOrCreate('launchShortcutAutoReadAloud', autoReadAloud ? 'true' : 'false');
     AppStorage.setOrCreate('launchShortcutNonce', Date.now());
   }
 
   static consume(): void {
     AppStorage.setOrCreate('launchShortcutAction', '');
     AppStorage.setOrCreate('launchShortcutBookUrl', '');
+    AppStorage.setOrCreate('launchShortcutAutoReadAloud', 'false');
   }
 
   static async openPending(context: Context, replaceWhenFallback: boolean = false): Promise<boolean> {
     const action = AppStorage.get<string>('launchShortcutAction') || '';
     const bookUrl = AppStorage.get<string>('launchShortcutBookUrl') || '';
+    const autoReadAloud = AppStorage.get<string>('launchShortcutAutoReadAloud') === 'true';
     if (action === OPEN_BOOK_SHORTCUT_ACTION && bookUrl) {
       RecentReadShortcut.consume();
-      return await RecentReadShortcut.openBook(bookUrl, replaceWhenFallback);
+      return await RecentReadShortcut.openBook(bookUrl, replaceWhenFallback, autoReadAloud);
     }
     if (action === RECENT_READ_SHORTCUT_ACTION) {
       RecentReadShortcut.consume();
-      return await RecentReadShortcut.openRecentRead(context, replaceWhenFallback);
+      return await RecentReadShortcut.openRecentRead(context, replaceWhenFallback, autoReadAloud);
     }
     return false;
   }
 
-  static async openRecentRead(context: Context, replaceWhenFallback: boolean = false): Promise<boolean> {
+  static async openRecentRead(context: Context, replaceWhenFallback: boolean = false,
+    autoReadAloud: boolean = false): Promise<boolean> {
     const book = await RecentReadShortcut.getRecentReadBook(context);
     if (!book) {
       if (replaceWhenFallback) {
@@ -75,15 +82,18 @@ export class RecentReadShortcut {
       return false;
     }
 
-    const target = new RouteTarget('pages/ReadBook', new RecentReadRouteParams(book.bookUrl, replaceWhenFallback));
+    const target = new RouteTarget('pages/ReadBook',
+      new RecentReadRouteParams(book.bookUrl, replaceWhenFallback, autoReadAloud));
     return await RecentReadShortcut.navigate(target, replaceWhenFallback);
   }
 
-  static async openBook(bookUrl: string, replaceWhenFallback: boolean = false): Promise<boolean> {
+  static async openBook(bookUrl: string, replaceWhenFallback: boolean = false,
+    autoReadAloud: boolean = false): Promise<boolean> {
     if (!bookUrl) {
       return false;
     }
-    const target = new RouteTarget('pages/ReadBook', new RecentReadRouteParams(bookUrl, replaceWhenFallback));
+    const target = new RouteTarget('pages/ReadBook',
+      new RecentReadRouteParams(bookUrl, replaceWhenFallback, autoReadAloud));
     return await RecentReadShortcut.navigate(target, replaceWhenFallback);
   }
 

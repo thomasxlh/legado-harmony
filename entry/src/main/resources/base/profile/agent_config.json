@@ -1,0 +1,72 @@
+{
+  "agentCards": [
+    {
+      "agentId": "legado_reader_agent",
+      "name": "轻观如是阅读助手",
+      "description": "轻观如是本地阅读应用的端侧智能体，可以继续阅读书架书籍、从上次位置朗读正文、查询阅读进度。书籍数据全程在设备本地处理，不上传云端。",
+      "provider": {
+        "organization": "intrimple",
+        "url": "https://github.com/thomasxlh/legado-harmony"
+      },
+      "version": "1.0.0",
+      "documentationUrl": "https://github.com/thomasxlh/legado-harmony/blob/main/README.md",
+      "capabilities": {
+        "streaming": false,
+        "pushNotifications": false,
+        "stateTransitionHistory": false,
+        "extendedAgentCard": false
+      },
+      "defaultInputModes": ["text/plain"],
+      "defaultOutputModes": ["text/plain", "application/json"],
+      "skills": [
+        {
+          "id": "continue_reading",
+          "name": "继续阅读",
+          "description": "打开用户最近阅读或指定的书籍，并定位到上次的阅读进度继续阅读。",
+          "tags": ["阅读", "继续", "打开", "书架", "看书"],
+          "examples": [
+            "继续读上次的书",
+            "打开《凡人修仙传》",
+            "我要继续看书"
+          ],
+          "inputModes": ["text/plain"],
+          "outputModes": ["text/plain"]
+        },
+        {
+          "id": "read_aloud",
+          "name": "朗读本书",
+          "description": "打开书籍并从上次阅读的位置开始朗读正文，支持指定书名或朗读最近在读的书。",
+          "tags": ["朗读", "听书", "语音", "读书"],
+          "examples": [
+            "给我读一下这本书",
+            "朗读书架上最近读的书",
+            "我要听书"
+          ],
+          "inputModes": ["text/plain"],
+          "outputModes": ["text/plain"]
+        },
+        {
+          "id": "reading_progress",
+          "name": "查询阅读进度",
+          "description": "查询最近阅读书籍的当前章节、章节标题和整体进度，也可以查询指定书名的阅读进度。",
+          "tags": ["进度", "章节", "查询", "看到哪"],
+          "examples": [
+            "我上次看到哪了",
+            "查一下我的阅读进度",
+            "《凡人修仙传》读到第几章了"
+          ],
+          "inputModes": ["text/plain"],
+          "outputModes": ["text/plain", "application/json"]
+        }
+      ],
+      "iconUrl": "https://appimg-drcn.dbankcdn.com/application/icon144/phone/dbcbb8665b084512bd9d9aef65466553.webp",
+      "category": "productivity",
+      "type": "APP",
+      "extension": "{\"protocolVersion\":\"1.0.0\",\"introduction\":\"你好，我是轻观如是的阅读助手，可以帮你继续阅读、朗读或查询阅读进度。\"}",
+      "appInfo": {
+        "deviceTypes": ["phone", "tablet"],
+        "minAppVersion": "4.1.0"
+      }
+    }
+  ]
+}
