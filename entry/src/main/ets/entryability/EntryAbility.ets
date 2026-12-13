@@ -25,6 +25,7 @@ import fs from '@ohos.file.fs';
 import { util } from '@kit.ArkTS';
 import { FullTextCacheCancelCoordinator } from '../utils/FullTextCacheCancelCoordinator';
 import { lanReaderServer } from '../core/lan/LanReaderServer';
+import { CaptchaSolver } from '../core/ai/CaptchaSolver';
 
 export default class EntryAbility extends UIAbility {
   private appliedColorMode: number = -1;
@@ -293,6 +294,10 @@ export default class EntryAbility extends UIAbility {
     setTimeout(() => {
       QuickJsDiagnostics.initialize(this.context).catch((error: Error) => {
         hilog.warn(0x0000, 'QuickJS', 'Migration initialization failed: %{public}s', error.message);
+      });
+      // 验证码识别模型（54MB rawfile）延迟加载：不阻塞首帧，首用时若未就绪会回退手动验证。
+      CaptchaSolver.get().ensureInitialized(this.context.getApplicationContext()).catch((e: Error) => {
+        hilog.warn(0x0000, 'testTag', 'Captcha solver init failed: %{public}s', e.message);
       });
       this.readerBootstrapPromise
         .then(() => ReaderFontBootstrap.registerFromSettings(

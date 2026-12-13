@@ -23,6 +23,7 @@ import { BookFieldSanitizer } from '../../utils/BookFieldSanitizer';
 import { QuickJsObservationContext } from '../script/QuickJsRuntimeStatus';
 import { RuleExecutionTarget, RuleValue } from '../rule/RuleValue';
 import { BookSourceDebugContext } from './BookSourceDebugModels';
+import { AutoCaptchaFlow } from '../ai/AutoCaptchaFlow';
 
 export interface ExploreEntry {
   title: string;
@@ -37,6 +38,7 @@ export interface ExploreSourceOption {
   sourceUrl: string;
   sourceGroup: string;
   platforms: string[];
+  displayName?: string;
 }
 
 export interface ExploreFilterGroup {
@@ -125,6 +127,7 @@ export class ExploreCoordinator {
   async getExploreSources(): Promise<ExploreSourceOption[]> {
     const sources = await appDb.getEnabledBookSourcesForExplore();
     const options: ExploreSourceOption[] = [];
+    let processed = 0;
     for (const source of sources) {
       if (this.cancelled) break;
       if (!source.enabledExplore || !source.exploreUrl) continue;
@@ -142,6 +145,11 @@ export class ExploreCoordinator {
         sourceGroup: (source.bookSourceGroup || '').trim(),
         platforms: platforms
       });
+      // 数千源的 loginUrl/exploreUrl 正则扫描合计可达数百毫秒，分片让出主线程避免连续阻塞。
+      processed++;
+      if (processed % 100 === 0) {
+        await CooperativeScheduler.yieldToEventLoop();
+      }
     }
     return options;
   }
@@ -149,12 +157,30 @@ export class ExploreCoordinator {
   async getEntries(platform: string = '', sourceUrl: string = '',
     debugContext: BookSourceDebugContext | null = null): Promise<ExploreEntry[]> {
     this.noticeMessage = '';
+    // 单源路径：所有调用方（发现页、源调试、局域网、校验器）都带具体 sourceUrl。
+    // 之前这里为了找 1 个源把全部启用发现书源（数千行、~20MB exploreUrl）拉到主线程，
+    // 是发现页 THREAD_BLOCK_6S 闪退的一半根因，现在只查目标源一行。
+    if (sourceUrl) {
+      const source = await appDb.getBookSource(sourceUrl);
+      if (!source || !source.enabled || !source.enabledExplore || !source.exploreUrl) return [];
+      if (!source.variable && this.requiresSourceVariable(source)) {
+        const hint = (source.variableComment || '').trim();
+        this.noticeMessage = hint ? `请先在书源编辑中填写书源变量：${hint}` :
+          '请先在书源编辑中填写书源变量（共享 Token）';
+        return [];
+      }
+      const exploreRule = this.effectiveExploreRule(source);
+      if (!exploreRule.bookList || !exploreRule.name || !exploreRule.bookUrl) {
+        console.warn('[ExploreCoordinator] skip source without explore rules:', source.bookSourceName);
+        return [];
+      }
+      return await this.parseExploreUrl(source, platform, debugContext);
+    }
     const sources = await appDb.getEnabledBookSourcesForExplore();
     const entries: ExploreEntry[] = [];
     for (const source of sources) {
       if (this.cancelled) break;
       if (!source.enabledExplore || !source.exploreUrl) continue;
-      if (sourceUrl && source.bookSourceUrl !== sourceUrl) continue;
       if (!source.variable && this.requiresSourceVariable(source)) {
         const hint = (source.variableComment || '').trim();
         this.noticeMessage = hint ? `请先在书源编辑中填写书源变量：${hint}` :
@@ -201,6 +227,26 @@ export class ExploreCoordinator {
         }
       }
       console.info('[ExploreCoordinator] response:', resp.statusCode, 'len:', resp.body?.length || 0, 'url:', resp.url);
+      if (VerificationSupport.shouldRequestBrowserVerification(source, resp.body, resp.statusCode, entry.url)) {
+        // 标准图片验证码闸门优先走端侧全自动识别提交；识别失败或非验证码类
+        // 挑战（Cloudflare JS 等）保持原有手动 VerifyWeb 流程兜底。
+        for (let autoAttempt = 0; autoAttempt < 2; autoAttempt++) {
+          const autoSolved = await AutoCaptchaFlow.trySolve(source, resp.body, reqUrl);
+          if (!autoSolved) break;
+          resp = EncodedSourceUrl.canHandle(reqUrl) ?
+            await this.fetchEncodedDataUrl(reqUrl, source) : await au.fetch(reqUrl, undefined, debugContext);
+          if (bodyJs) {
+            const scriptedBody = await this.executeResponseBodyScript(source, bodyJs, resp.body || '',
+              resp.url || reqUrl, page, debugContext);
+            if (scriptedBody) {
+              resp = { ...resp, body: scriptedBody, success: true, statusCode: 200 };
+            }
+          }
+          if (!VerificationSupport.shouldRequestBrowserVerification(source, resp.body, resp.statusCode, entry.url)) {
+            break;
+          }
+        }
+      }
       if (VerificationSupport.shouldRequestBrowserVerification(source, resp.body, resp.statusCode, entry.url)) {
         const verifyUrl = VerificationSupport.pickVerificationUrl(source, reqUrl, entry.url);
         VerificationSupport.requestVerification(verifyUrl, `${source.bookSourceName} 验证`, source);

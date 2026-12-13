@@ -364,13 +364,69 @@ export function resetReaderStateForBookLoad(page: ReadBookPage): void {
     page.pageRenderVersion++;
 }
 
+let fetchFallbackRecoveryTimer: number = -1;
+let fetchFallbackRecoveryReloadCount = 0;
+let fetchFallbackRecoveryChapter = -1;
+
+function clearFetchFallbackRecovery(): void {
+  if (fetchFallbackRecoveryTimer !== -1) {
+    clearInterval(fetchFallbackRecoveryTimer);
+    fetchFallbackRecoveryTimer = -1;
+  }
+}
+
+/**
+ * 正文取文超时落入占位文案后的自愈监视：后台取文（预载重抓或主动重试）完成写缓存时
+ * 自动从缓存重载渲染，避免“内容已进缓存、界面却停在加载失败占位”的永久卡死。
+ * 超时后 20s 仍无缓存则主动重触发一次取文（引擎内建去重，重复调用只会 join 在飞任务）。
+ */
+function scheduleFetchFallbackRecovery(page: ReadBookPage, chapterIndex: number, loadSerial: number): void {
+  clearFetchFallbackRecovery();
+  if (fetchFallbackRecoveryChapter !== chapterIndex) {
+    fetchFallbackRecoveryChapter = chapterIndex;
+    fetchFallbackRecoveryReloadCount = 0;
+  }
+  const engine = ReadBookEngine.get();
+  const startedAt = Date.now();
+  let retried = false;
+  fetchFallbackRecoveryTimer = setInterval(() => {
+    if (fetchFallbackRecoveryTimer === -1) return;
+    if (loadSerial !== page.contentLoadSerial || page.currentChapterIndex !== chapterIndex) {
+      clearFetchFallbackRecovery();
+      return;
+    }
+    const elapsed = Date.now() - startedAt;
+    if (elapsed > 120000) {
+      clearFetchFallbackRecovery();
+      return;
+    }
+    if (engine.hasCachedContent(chapterIndex)) {
+      clearFetchFallbackRecovery();
+      if (fetchFallbackRecoveryReloadCount >= 3) return;
+      fetchFallbackRecoveryReloadCount++;
+      console.info('[Reader] 正文占位自愈：缓存到达，重新加载章节', chapterIndex);
+      loadContent(page, false, chapterIndex).catch((err: Error) => {
+        console.error('[Reader] 正文占位自愈重载失败:', err);
+      });
+      return;
+    }
+    if (!retried && elapsed >= 20000) {
+      retried = true;
+      console.info('[Reader] 正文超时后自动重试取文', chapterIndex);
+      engine.loadContent(chapterIndex).catch((err: Error) => {
+        console.error('[Reader] 自动重试取文失败:', err);
+      });
+    }
+  }, 4000);
+}
+
 export async function loadContent(page: ReadBookPage, silent: boolean = false, targetChapterIndex: number = page.currentChapterIndex, preferImmediatePagination: boolean = false): Promise<boolean> {
     if (page.chapters.length === 0) {
       page.setReaderContent(page.buildBookPreview());
       page.isLoading = false;
       return false;
     }
-    
+
     const engine = ReadBookEngine.get();
     if (engine.book?.bookUrl !== (page.book?.bookUrl || page.bookUrl)) return false;
     const chapterIndex = page.clampChapterIndex(targetChapterIndex);
@@ -382,6 +438,7 @@ export async function loadContent(page: ReadBookPage, silent: boolean = false, t
       page.loadStatus = '正在加载章节内容...';
     }
     try {
+      let timedOut = false;
       // 挂起兜底：取文链可能永不返回，超时按获取失败处理，避免永远停在加载遮罩上。
       let body = await page.withReaderFetchTimeout(engine.loadContent(chapterIndex), READER_CONTENT_FETCH_TIMEOUT_MS);
       if (loadSerial !== page.contentLoadSerial) {
@@ -391,6 +448,7 @@ export async function loadContent(page: ReadBookPage, silent: boolean = false, t
         // 超时兜底：放弃引擎里仍挂起的取文任务，防止后续重试 join 同一个永不完结的 Promise 反复失败。
         engine.abandonChapterLoad(chapterIndex);
         body = '';
+        timedOut = true;
       }
       let loadedContent = await page.prepareReaderContentRules(body, chapterIndex);
       ReaderOpenTrace.mark(page.bookUrl, 'content-preprocessed', `length=${loadedContent.length}`);
@@ -422,6 +480,7 @@ export async function loadContent(page: ReadBookPage, silent: boolean = false, t
       if (body) {
         page.content = loadedContent;
         page.chapters = [...engine.chapters];
+        fetchFallbackRecoveryChapter = -1;
       } else {
         page.updatePendingVerification();
         const c = page.chapters[chapterIndex];
@@ -429,6 +488,9 @@ export async function loadContent(page: ReadBookPage, silent: boolean = false, t
           (c ? `${c.title}\n\n章节正文加载失败。请点击右上角“刷新本章”或“换源”。` :
             '章节正文加载失败。请点击右上角“更多操作”，选择“重试”。');
         page.content = loadedContent;
+        if (timedOut && !page.verificationUrl) {
+          scheduleFetchFallbackRecovery(page, chapterIndex, loadSerial);
+        }
       }
       page.detectReaderComicMode(loadedContent);
       let restoredPagination = body ?

@@ -1,6 +1,7 @@
 import { Book, BookChapter, BookSource, SearchBook } from '../../model/data/Book';
 import { appDb } from '../../model/data/AppDatabase';
 import { WebBookService } from './WebBookService';
+import { ComicImagePipeline } from './ComicImagePipeline';
 import { SearchCoordinator } from './SearchCoordinator';
 import { CoverUrlNormalizer } from '../../utils/CoverUrlNormalizer';
 import { LocalChapterContentLoader } from './LocalChapterContentLoader';
@@ -537,6 +538,9 @@ export class ReadBookEngine {
     if (cached && !this.isInvalidChapterContent(cached)) {
       this.putChapterCache(idx, cached);
       chapter.cacheDate = chapter.cacheDate || Date.now();
+      // 打开历史缓存章节时回填图片预取：老章节在图片离线缓存上线前落库，此处补齐图片二进制。
+      ComicImagePipeline.queuePrefetchFromContent(cached,
+        ComicImagePipeline.chapterKey(sessionBookUrl, idx));
       ReaderOpenTrace.mark(sessionBookUrl, 'content-disk-hit', `chapter=${idx} length=${cached.length}`);
       return cached;
     }
@@ -567,6 +571,9 @@ export class ReadBookEngine {
     if (text && !this.isInvalidChapterContent(text)) {
       this.putChapterCache(idx, text);
       ReaderOpenTrace.mark(sessionBookUrl, 'content-network-ready', `chapter=${idx} length=${text.length}`);
+      // 抓取成功即预取整章图片：单章阅读、预载、批量缓存（缓存全文/指定章节/书架后台缓存）全部经由本路径。
+      ComicImagePipeline.queuePrefetchFromContent(text,
+        ComicImagePipeline.chapterKey(sessionBookUrl, idx));
       try {
         await appDb.saveCachedChapterContent(sessionBookUrl, chapter, text);
       } catch (err) {

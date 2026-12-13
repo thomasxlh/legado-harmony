@@ -1207,7 +1207,7 @@ export class BookSourceStageWebRuntime {
       `return {attr:function(n){var v=attrs[String(n??'').toLowerCase()];return v===undefined?'':v;},` +
       `hasAttr:function(n){return attrs[String(n??'').toLowerCase()]!==undefined;},` +
       `text:function(){return elementText(html);},ownText:function(){return elementOwnText(html);},` +
-      `html:function(){return html;},toString:function(){return elementText(html);}};}` +
+      `html:function(){return html;},toJSON:function(){return html;},toString:function(){return elementText(html);}};}` +
       `function getElementList(k){var list=ruleResultValue(String(k??'')+'@html',true);` +
       `return list.map(function(item){return elementFromHtml(item);});}` +
       `const cookieData=Object.assign({},S.cookies||{});const cookie={getCookie:function(k){k=String(k??'');` +
@@ -1321,6 +1321,7 @@ export class BookSourceStageWebRuntime {
       `getString:function(k){return ruleResultValue(k,false);},` +
       `getStringList:function(k){return ruleResultValue(k,true);},` +
       `getElement:function(k){return getElementList(k);},` +
+      `getElements:function(k){return getElementList(k);},` +
       `setContent:function(v){this.__setContextContent(typeof v==='string'?v:JSON.stringify(v??''));return true;},` +
       `timeFormat:function(v){try{return new NativeDate(Number(v)).toISOString().replace('T',' ').replace('Z','');}catch(e){return String(v??'');}},` +
       `timeFormatUTC:function(v){try{return new NativeDate(Number(v)).toISOString();}catch(e){return String(v??'');}},` +

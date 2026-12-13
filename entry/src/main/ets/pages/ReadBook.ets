@@ -23,6 +23,7 @@ import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { Book, BookChapter, Bookmark, BookSource, SearchBook, HttpTTS } from '../model/data/Book';
 import { AppDatabase } from '../model/data/AppDatabase';
 import { ReadBookEngine } from '../core/book/ReadBookEngine';
+import { ComicImagePipeline } from '../core/book/ComicImagePipeline';
 import { BookTypeSupport } from '../core/book/BookTypeSupport';
 import { LocalBookService } from '../core/book/LocalBookService';
 import { WebDavBookService } from '../webdav/WebDavBookService';
@@ -427,6 +428,8 @@ export struct ReadBookPage {
   @State tocVisibleItemCount: number = 1;
   @State tocScrollbarDragging: boolean = false;
   @State tocScrollbarDragOffset: number = 0;
+  /** 目录图片徽标进度版本：由 ComicImagePipeline 下载回调节流递增，驱动 x/y → 可离线 实时刷新。 */
+  @State tocImageBadgeRevision: number = 0;
   tocSearchRequestSerial: number = 0;
   tocScrollbarPointerAnchor: number = 0;
   tocScrollbarPendingIndex: number = -1;
@@ -1061,6 +1064,10 @@ export struct ReadBookPage {
   async aboutToAppear() {
     // 后台/媒体控制器必须先于一切回调注册装配完成（aboutToAppear 是 async，避免 await 后才初始化）。
     this.ttsBackgroundCtrl = new ReaderTtsBackgroundController(new ReadBookTtsBackgroundHost(this));
+    // 图片下载进度回调：目录面板打开时徽标从 图片 x/y 实时刷到 可离线。
+    ComicImagePipeline.setStatListener((): void => {
+      this.tocImageBadgeRevision++;
+    });
     // isLoading 初始即 true（后续同值赋值不触发 @Watch），这里显式启动慢加载提示计时。
     this.scheduleReaderLoadingSlowHint();
     ReaderProgressCheckpoint.attach(this.ttsFloatingSessionOwnerId,
@@ -1136,7 +1143,9 @@ export struct ReadBookPage {
     this.updateVolumeKeySubscription();
     if (this.pagedContentText && this.shouldUseReaderLayoutV2(this.pagedContentText) &&
       !this.readerV2PageSet(this.currentChapterIndex, this.pagedContentText)) {
-      this.readerInitialPageReady = false;
+      if (!this.readerInitialPageReady || this.contentPages.length === 0) {
+        this.readerInitialPageReady = false;
+      }
       this.pendingRestorePageIndex = Math.max(this.pendingRestorePageIndex, this.currentPageIndex);
       this.paginateContent(this.content);
     }
@@ -1269,6 +1278,7 @@ export struct ReadBookPage {
 
   aboutToDisappear() {
     AppStorage.setOrCreate<boolean>('shelfReaderDirectTransition', false);
+    ComicImagePipeline.setStatListener(null);
     this.resetReaderScreenOrientation();
     this.readerPageVisible = false;
     this.autoPageTurnController.stop();
@@ -3035,11 +3045,14 @@ TtsGlobalCapsule({
             scrollbarThumbLength: this.tocScrollbarThumbLength(),
             scrollbarThumbOffset: this.tocDisplayedScrollbarThumbOffset(),
             viewportHeight: this.tocListViewportHeight,
+            badgeRevision: this.tocImageBadgeRevision,
             scroller: this.tocScroller,
             resolveGlobalIndex: (localIndex: number): number => this.tocGlobalIndex(localIndex),
             chapterTitleOf: (globalIndex: number): string => this.getChapterTitle(globalIndex),
             titleColorOf: (chapter: BookChapter, globalIndex: number): string =>
               this.getTocTitleColor(chapter, globalIndex),
+            cacheBadgeTextOf: (chapter: BookChapter, globalIndex: number, revision: number): string =>
+              this.getTocCacheBadgeText(chapter, globalIndex, revision),
             onSelectChapter: (globalIndex: number): void => {
               this.showToc = false;
               this.showMenu = false;
@@ -3615,6 +3628,21 @@ TtsGlobalCapsule({
   applyReaderApplicationFont(familyName: string): void { ReaderChromeThemeOps.applyReaderApplicationFont(this, familyName); }
   saveReaderFontSettings(): void { ReaderChromeThemeOps.saveReaderFontSettings(this); }
   getTocTitleColor(chapter: BookChapter, index: number): string { return ReaderChromeThemeOps.getTocTitleColor(this, chapter, index); }
+  /**
+   * 目录「已缓存」徽标文案：图片完整性感知。
+   * 无统计（纯文本章/本会话未触达）→ 已缓存；部分落盘 → 图片 x/y；全部落盘 → 可离线。
+   */
+  getTocCacheBadgeText(chapter: BookChapter, index: number, revision: number): string {
+    const stat = ComicImagePipeline.getChapterImageStat(
+      ComicImagePipeline.chapterKey(this.book?.bookUrl || '', index));
+    if (!stat || stat.total <= 0) {
+      return '已缓存';
+    }
+    if (stat.done >= stat.total) {
+      return '可离线';
+    }
+    return `图片 ${stat.done}/${stat.total}`;
+  }
   setReaderContent(text: string): void { ReaderChromeThemeOps.setReaderContent(this, text); }
   openTocPanel(): void { ReaderChromeThemeOps.openTocPanel(this); }
   async refreshTocFromPanel(): Promise<void> { return ReaderChromeThemeOps.refreshTocFromPanel(this); }

@@ -24,6 +24,9 @@ export interface HttpRequest {
   // Script-bridge requests run inside a serial runtime: a hung request stalls every queued
   // task, so the doubled-timeout idempotent retry is skipped for them (caller re-runs instead).
   noTimeoutRetry?: boolean;
+  // 部分 CDN 与 Network Kit 的 HTTP/2 互操作异常（表现为 operation timeout 长时间挂死后才失败），
+  // 置位后首跳即走 HTTP/1.1，不再先经历一次注定失败的 HTTP/2 尝试。
+  forceHttp1?: boolean;
 }
 
 export interface HttpResponse {
@@ -139,7 +142,9 @@ export class HttpClient {
         headers: { ...this.defaultHeaders, ...req.headers },
         body: req.body,
         webJs: req.webJs,
-        timeoutMs: Math.max(req.connectTimeout || 0, req.readTimeout || 0, this.timeout),
+        // WebView 抓取等的是整页 load（含图片等子资源），AMP 章节页这类重资源页
+        // 主框架 load 可达 10-20s，原生 HTTP 超时（8-10s）会先于 onPageEnd 触发。
+        timeoutMs: Math.max(req.connectTimeout || 0, req.readTimeout || 0, this.timeout, 30000),
         maxResponseBytes: req.maxResponseBytes
       });
     }
@@ -276,7 +281,7 @@ export class HttpClient {
     if (!req.url || req.url.trim() === '') {
       return { url: '', statusCode: 0, headers: {}, data: new Uint8Array(), success: false, error: 'empty url' };
     }
-    const response = await this.executeBinaryWithProtocol(req, maxResponseBytes, false);
+    const response = await this.executeBinaryWithProtocol(req, maxResponseBytes, !!req.forceHttp1);
     if (!response.success && this.shouldRetryWithHttp1(req.url, response.error || '')) {
       console.info('[HttpClient] binary HTTP/2 failed; retrying once with HTTP/1.1:', this.hostForLog(req.url));
       return await this.executeBinaryWithProtocol(req, maxResponseBytes, true);

@@ -29,6 +29,8 @@ export class AnalyzeUrl {
   private client: HttpClient;
   private runtimeSourceHeaders: Record<string, string>;
   private noTimeoutRetry: boolean = false;
+  /** 原生 HTTP 被站点 JS 验证（镜像站挑战页）拦截后，调用方强制后续请求改走隐藏 WebView 传输。 */
+  private forceWebView: boolean = false;
   /** Optional cancellation callback; when set, stuck rate-limiter waits abort immediately. */
   private cancelCheck?: () => boolean;
   /** 搜索场景注入：限流等待上限 + 等待开始/结束回调（暂停单源网络超时计时）。 */
@@ -58,6 +60,12 @@ export class AnalyzeUrl {
   /** Marks bridge-issued requests to skip the doubled-timeout idempotent retry. */
   setNoTimeoutRetry(value: boolean): AnalyzeUrl {
     this.noTimeoutRetry = value;
+    return this;
+  }
+
+  /** 强制后续 fetch 使用 WebView 传输（保持同一 AnalyzeUrl 的 header/cookie/限流语义）。 */
+  setForceWebView(value: boolean): AnalyzeUrl {
+    this.forceWebView = value;
     return this;
   }
 
@@ -460,7 +468,7 @@ export class AnalyzeUrl {
       body: this.config.body,
       charset: this.config.charset,
       useCookieJar: this.source ? this.source.enabledCookieJar !== false : true,
-      useWebView: this.config.useWebView,
+      useWebView: this.config.useWebView || this.forceWebView,
       webJs: this.config.webJs || undefined,
       noTimeoutRetry: this.noTimeoutRetry || undefined
     };

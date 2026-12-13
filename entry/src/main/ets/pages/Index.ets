@@ -148,7 +148,10 @@ struct Index {
   }
 
   onAppDarkModeChanged(): void {
-    this.hdsMaterialRenderBranch = !this.hdsMaterialRenderBranch;
+    // 输入法弹起/收起会触发系统 onConfigurationUpdate 被动改写 appDarkMode（见 immersiveTabs
+    // 的 key 注释）。这里绝不能翻转 hdsMaterialRenderBranch：if/else 分支切换会把 HdsTabs
+    // （含搜索页输入框）整树销毁重建，焦点随组件销毁丢失，键盘立即自动收起、无法连续输入。
+    // 深色模式变化由各组件的 appDarkMode 属性绑定实时刷新（材质/颜色/系统栏），无需重建整树。
     this.syncHomeSystemBars();
   }
 
@@ -7380,6 +7383,7 @@ struct ExplorePage {
       if (!this.isCurrentExploreLoad(loadVersion)) return;
       // 数据库查询已经按书源管理中的 customOrder 排序，同时只会返回已启用的书源。
       this.sourceOptions = sourceOptions;
+      this.prepareExploreSourceDisplayNames(sourceOptions);
       this.exploreSourceGroups = this.buildExploreSourceGroups();
       if (this.activeExploreSourceGroup !== '__all__' &&
         !this.exploreSourceGroups.includes(this.activeExploreSourceGroup)) {
@@ -8439,20 +8443,36 @@ struct ExplorePage {
     this.exploreSourceDataSource.replace(this.getFilteredExploreSourceOptions());
   }
 
+  prepareExploreSourceDisplayNames(options: ExploreSourceOption[]): void {
+    const nameCounts = new Map<string, number>();
+    for (const option of options) {
+      const name = option.sourceName || '未命名书源';
+      nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
+    }
+    for (const option of options) {
+      const name = option.sourceName || '未命名书源';
+      if ((nameCounts.get(name) || 0) <= 1) {
+        option.displayName = name;
+        continue;
+      }
+      const sourceKey = (option.sourceUrl || '无地址').replace(/^https?:\/\//i, '').replace(/\/$/, '');
+      option.displayName = `${name} · ${sourceKey}`;
+    }
+  }
+
   exploreSourceDisplayName(option: ExploreSourceOption): string {
-    const name = option.sourceName || '未命名书源';
-    const duplicateCount = this.sourceOptions.filter((candidate: ExploreSourceOption): boolean =>
-      (candidate.sourceName || '未命名书源') === name).length;
-    if (duplicateCount <= 1) return name;
-    const sourceKey = (option.sourceUrl || '无地址').replace(/^https?:\/\//i, '').replace(/\/$/, '');
-    return `${name} · ${sourceKey}`;
+    return option.displayName || option.sourceName || '未命名书源';
   }
 
   buildExploreSourceGroups(): string[] {
     const groups: string[] = [];
+    const seen = new Set<string>();
     for (const option of this.sourceOptions) {
       const group = this.exploreSourceGroupLabel(option.sourceGroup);
-      if (!groups.includes(group)) groups.push(group);
+      if (!seen.has(group)) {
+        seen.add(group);
+        groups.push(group);
+      }
     }
     return groups;
   }
@@ -9476,9 +9496,41 @@ struct SearchPage {
     }
     this.pendingSelectedSourceUrlsRaw = (this.singleSourceSearchUrl ? [this.singleSourceSearchUrl] :
       this.effectiveSelectedSourceUrls()).join('\n');
-    this.expandedSearchSourceGroups = this.sourceGroups.length === 1 &&
-      this.searchableSources.length <= SEARCH_SOURCE_PICKER_AUTO_EXPAND_MAX ? this.sourceGroups.slice() : [];
+    this.expandedSearchSourceGroups = this.initialExpandedSearchSourceGroups();
     this.showSearchSourcePicker = true;
+  }
+
+  /** 弹窗初始展开分组：部分选中时自动展开含已选书源的分组，让已选状态一进来就可见；
+   *  全选/未选时保持原有收起逻辑，展开行数超过上限时放弃展开，避免一次性渲染过多行。 */
+  initialExpandedSearchSourceGroups(): string[] {
+    if (this.sourceGroups.length === 1 &&
+      this.searchableSources.length <= SEARCH_SOURCE_PICKER_AUTO_EXPAND_MAX) {
+      return this.sourceGroups.slice();
+    }
+    const selected = this.pendingSelectedUrlSet();
+    if (selected.size === 0 || selected.size === this.searchableSourceUrls().length) {
+      return [];
+    }
+    const groups: string[] = [];
+    let expandedRowCount = 0;
+    for (const group of this.sourceGroups) {
+      const sources = this.searchSourcesInGroup(group);
+      let groupHasSelected = false;
+      for (const source of sources) {
+        if (source.bookSourceUrl && selected.has(source.bookSourceUrl)) {
+          groupHasSelected = true;
+          break;
+        }
+      }
+      if (groupHasSelected) {
+        groups.push(group);
+        expandedRowCount += sources.length;
+        if (expandedRowCount > SEARCH_SOURCE_PICKER_AUTO_EXPAND_MAX) {
+          return [];
+        }
+      }
+    }
+    return groups;
   }
 
   filteredSearchableSources(): BookSource[] {
@@ -9598,9 +9650,38 @@ struct SearchPage {
     return selectedCount === total ? 2 : 1;
   }
 
-  togglePendingAllSources(): void {
-    this.setPendingSelectedSourceUrls(this.pendingSourceSelectionState(this.searchableSourceUrls()) === 2 ?
-      [] : this.searchableSourceUrls());
+  filteredSearchableSourceUrls(): string[] {
+    const urls: string[] = [];
+    for (const source of this.filteredSearchableSources()) {
+      const url = (source.bookSourceUrl || '').trim();
+      if (url) urls.push(url);
+    }
+    return urls;
+  }
+
+  togglePendingVisibleSources(): void {
+    const visibleUrls = this.filteredSearchableSourceUrls();
+    if (this.pendingSourceSelectionState(visibleUrls) === 2) {
+      const removed = new Set<string>();
+      for (const url of visibleUrls) removed.add(url);
+      this.setPendingSelectedSourceUrls(this.pendingSelectedSourceUrls()
+        .filter((url: string): boolean => !removed.has(url)));
+      return;
+    }
+    this.setPendingSelectedSourceUrls(this.pendingSelectedSourceUrls().concat(visibleUrls));
+  }
+
+  invertPendingSourceSelection(): void {
+    const selected = this.pendingSelectedUrlSet();
+    const scopeUrls = this.filteredSearchableSourceUrls();
+    const scopeSet = new Set<string>();
+    for (const url of scopeUrls) scopeSet.add(url);
+    const result: string[] = this.pendingSelectedSourceUrls()
+      .filter((url: string): boolean => !scopeSet.has(url));
+    for (const url of scopeUrls) {
+      if (!selected.has(url)) result.push(url);
+    }
+    this.setPendingSelectedSourceUrls(result);
   }
 
   togglePendingSourceGroup(group: string): void {
@@ -9714,6 +9795,10 @@ struct SearchPage {
     for (const url of this.searchableSourceUrls()) available.add(url);
     const selected = this.pendingSelectedSourceUrls()
       .filter((url: string): boolean => available.has(url));
+    if (selected.length === 0 && available.size > 0) {
+      HdsFeedback.showToast('请至少选择一个书源');
+      return;
+    }
     this.selectedSourceUrlsRaw = selected.length === available.size ? '' :
       (selected.length > 0 ? selected.join('\n') : this.NO_SOURCES_SELECTED);
     this.selectedSourceGroupsRaw = '';
@@ -10152,9 +10237,6 @@ struct SearchPage {
         })
 
       Row() {
-        Toggle({ type: ToggleType.Checkbox, isOn: this.pendingSourceSelectionState(this.searchableSourceUrls()) === 2 })
-          .selectedColor(this.buttonColor())
-          .hitTestBehavior(HitTestMode.None)
         Column({ space: 2 }) {
           Text('全部书源')
             .fontSize(15)
@@ -10166,31 +10248,38 @@ struct SearchPage {
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
-        Text(this.pendingSourceSelectionState(this.searchableSourceUrls()) === 2 ? '取消全选' : '全选')
+        Text(this.pendingSourceSelectionState(this.filteredSearchableSourceUrls()) === 2 ? '取消全选' : '全选')
           .fontSize(12)
           .fontColor(this.buttonColor())
+          .height(36)
+          .padding({ left: 12, right: 4 })
+          .textAlign(TextAlign.Center)
+          .onClick(() => this.togglePendingVisibleSources())
+        Text('反选')
+          .fontSize(12)
+          .fontColor(this.buttonColor())
+          .height(36)
+          .padding({ left: 12, right: 4 })
+          .margin({ left: 4 })
+          .textAlign(TextAlign.Center)
+          .onClick(() => this.invertPendingSourceSelection())
       }
       .width('100%')
       .constraintSize({ minHeight: 56 })
       .padding({ left: 12, right: 12, top: 8, bottom: 8 })
       .margin({ top: 10, bottom: 8 })
       .alignItems(VerticalAlign.Center)
-      .onClick(() => this.togglePendingAllSources())
 
       List({ space: 8 }) {
         ForEach(this.filteredSearchSourceGroups(), (group: string) => {
           ListItem() {
             Column() {
               Row() {
-                Row() {
-                  Toggle({ type: ToggleType.Checkbox, isOn: this.pendingSourceSelectionState(this.searchSourcesInGroup(group)
-                    .map((source: BookSource): string => source.bookSourceUrl)) === 2 })
-                    .selectedColor(this.buttonColor())
-                    .hitTestBehavior(HitTestMode.None)
-                }
-                .height(48)
-                .padding({ left: 12, right: 10 })
-                .onClick(() => this.togglePendingSourceGroup(group))
+                Toggle({ type: ToggleType.Checkbox, isOn: this.pendingSourceSelectionState(this.searchSourcesInGroup(group)
+                  .map((source: BookSource): string => source.bookSourceUrl)) === 2 })
+                  .selectedColor(this.buttonColor())
+                  .hitTestBehavior(HitTestMode.None)
+                  .margin({ left: 12, right: 10 })
 
                 Column({ space: 2 }) {
                   Text(group)
@@ -10216,7 +10305,9 @@ struct SearchPage {
                   .onClick(() => this.toggleSearchSourceGroupExpanded(group))
               }
               .width('100%')
+              .constraintSize({ minHeight: 48 })
               .alignItems(VerticalAlign.Center)
+              .onClick(() => this.togglePendingSourceGroup(group))
 
               if (this.isSearchSourceGroupExpanded(group)) {
                 Divider()

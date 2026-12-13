@@ -213,7 +213,7 @@ export class WebBookFetchRuntime {
       if (this.active !== task) return;
       const snapshot = this.parseSnapshot(raw);
       if (!snapshot || !snapshot['html']) {
-        this.scheduleInspect(task, 400);
+        this.scheduleInspect(task, 300);
         return;
       }
       const html = snapshot['html'];
@@ -222,7 +222,14 @@ export class WebBookFetchRuntime {
       // callback can arrive after the pending request has migrated to it; never mistake the
       // 39-byte empty document for the requested source response.
       if (!/^https?:\/\//i.test(snapshotUrl)) {
-        this.scheduleInspect(task, 400);
+        this.scheduleInspect(task, 300);
+        return;
+      }
+      // Gatekeeper 类 PoW 挑战页（baozimhcn/bzmgcn 镜像族）在原 URL 上原地验证，
+      // 通过后 location.replace 回原地址加载真实页面。挑战 HTML 出现时"页面稳定"
+      // 不等于抓取完成，继续轮询；挑战失败会停在失败页，由任务超时兜底。
+      if (html.indexOf('__gatekeeper_challenge') >= 0) {
+        this.scheduleInspect(task, 600);
         return;
       }
       const maxBytes = task.request.maxResponseBytes || 0;
@@ -235,7 +242,7 @@ export class WebBookFetchRuntime {
       task.stableCount = signature === task.lastSignature ? task.stableCount + 1 : 0;
       task.lastSignature = signature;
       if (task.stableCount < 2 || snapshot['ready'] !== 'complete') {
-        this.scheduleInspect(task, 400);
+        this.scheduleInspect(task, 300);
         return;
       }
       this.resolveBody(task, snapshot['url'] || task.request.url, html);

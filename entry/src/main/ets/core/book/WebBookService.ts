@@ -16,7 +16,7 @@ import { ReaderImageMarker } from './ReaderImageMarker';
 import { JsRuntime } from '../rule/JsRuntime';
 import { ScriptEngine, ScriptEngineContext } from '../rule/ScriptEngine';
 import { ComicImagePipeline } from './ComicImagePipeline';
-import { BookSourceRuntimeRouter, SourceRuntimeStage } from './BookSourceRuntimeRouter';
+import { SourceRuntimeStage } from './BookSourceRuntimeRouter';
 import { BookSourceStageWebRuntime, StageWebRuntimeRequest } from './BookSourceStageWebRuntime';
 import { ReaderActionMarker } from './ReaderActionMarker';
 import { BookSourceInteractionPostProcessor } from './BookSourceInteractionPostProcessor';
@@ -28,6 +28,7 @@ import { BookSourceAudioWebRuntime } from './BookSourceAudioWebRuntime';
 import { BookSourceMetadataSupport } from './BookSourceMetadataSupport';
 import { RuleExecutionTarget, RuleValue } from '../rule/RuleValue';
 import { BookSourceDebugContext } from './BookSourceDebugModels';
+import { AutoCaptchaFlow } from '../ai/AutoCaptchaFlow';
 
 class ContentPageData {
   content: string = '';
@@ -85,6 +86,10 @@ class ReconciledPageTemplate {
   token: number = 0;
 }
 
+/** 已确认只允许隐藏 WebView 传输（直连 401/403/406/429 等反爬拦截）的站点主机名。
+ *  进程内记忆：下一章/下一本书直接走 WebView，跳过注定失败的直连往返（每章省一次请求+几百毫秒）。 */
+const webviewTransportHosts = new Set<string>();
+
 export class WebBookService {
   static readonly GENERIC_TOC_FALLBACK_KEY: string = '__genericTocFallback';
   /** 阅读路径等待书源 concurrentRate 令牌的累计上限：超过即放弃，防止章节加载被无上限限流排队卡死。 */
@@ -118,9 +123,10 @@ export class WebBookService {
     }
     console.log('[WS] getBookInfo');
     const au = new AnalyzeUrl(source, this.http);
-    const resp = EncodedSourceUrl.canHandle(book.bookUrl) ?
+    let resp = EncodedSourceUrl.canHandle(book.bookUrl) ?
       await this.fetchEncodedDataUrl(book.bookUrl, source) : await au.fetch(book.bookUrl, undefined, debugContext);
     console.log('[WS] getBookInfo resp:', resp.success, 'len:', resp.body.length);
+    resp = await this.resolveCaptchaGate(au, source, book.bookUrl, source.bookInfoRule.init, resp, debugContext);
     if (this.requestVerificationIfNeeded(source, book.bookUrl, resp.body, resp.statusCode, source.bookInfoRule.init)) {
       return book;
     }
@@ -385,6 +391,8 @@ export class WebBookService {
       const pageKey = this.urlWithoutFragment(currentResp.url || currentUrl);
       if (seenPageUrls.has(pageKey)) break;
       seenPageUrls.add(pageKey);
+      currentResp = await this.resolveCaptchaGate(au, source, currentUrl, tocRule.chapterList,
+        currentResp, debugContext);
       if (this.requestVerificationIfNeeded(source, currentUrl, currentResp.body, currentResp.statusCode, tocRule.chapterList)) {
         break;
       }
@@ -559,6 +567,8 @@ export class WebBookService {
     ctx.loadFromJson(book.variable);
     this.seedBookVariables(ctx, book.bookUrl);
     this.seedSourceVariables(ctx, source);
+    firstResp = await this.resolveCaptchaGate(au, source, firstResp.url || tocUrl, tocRule.chapterList,
+      firstResp, null);
     const page1Url = firstResp.url || tocUrl;
     const baseUrl = BookUrlResolver.effectiveBase(firstResp, tocUrl, book.bookUrl || source.bookSourceUrl);
     if (this.requestVerificationIfNeeded(source, page1Url, firstResp.body, firstResp.statusCode,
@@ -711,8 +721,9 @@ export class WebBookService {
   /** 抓取并按 lite 字段解析单个目录页（测量专用，throwaway 规则上下文，与 Legado 子页语义一致）。 */
   private async fetchLiteTocPage(au: AnalyzeUrl, source: BookSource, book: Book,
     url: string): Promise<LiteTocPage | null> {
-    const resp = await this.fetchTocPage(au, source, url, null);
+    let resp = await this.fetchTocPage(au, source, url, null);
     if (!resp || !resp.success || !resp.body) return null;
+    resp = await this.resolveCaptchaGate(au, source, url, source.tocRule.chapterList, resp, null);
     if (this.requestVerificationIfNeeded(source, url, resp.body, resp.statusCode,
       source.tocRule.chapterList)) {
       return null;
@@ -1017,8 +1028,10 @@ export class WebBookService {
     const workerCount = Math.min(urls.length, 8);
     const parseOne = async (index: number): Promise<void> => {
       const url = urls[index];
-      const pageResp = await this.fetchTocPage(au, source, url, debugContext);
+      let pageResp = await this.fetchTocPage(au, source, url, debugContext);
       if (!pageResp || !pageResp.success || !pageResp.body) return;
+      pageResp = await this.resolveCaptchaGate(au, source, url, source.tocRule.chapterList,
+        pageResp, debugContext);
       if (this.requestVerificationIfNeeded(source, url, pageResp.body, pageResp.statusCode,
         source.tocRule.chapterList)) {
         return;
@@ -1252,6 +1265,11 @@ export class WebBookService {
     // concurrentRate 限流排队等待设上限，避免带限流配置的书源把章节加载卡在无上限的排队上。
     const au = new AnalyzeUrl(source, this.http, {}, shouldCancel || undefined);
     au.setRateLimitHooks({ maxWaitMs: WebBookService.READER_RATE_LIMIT_MAX_WAIT_MS });
+    const chapterHost = WebBookService.hostOfUrl(chapter.url);
+    if (chapterHost && webviewTransportHosts.has(chapterHost)) {
+      // 该站点此前直连已被反爬拦截、仅 WebView 重试成功：直接启用 WebView 传输。
+      au.setForceWebView(true);
+    }
     let resp: HttpResponse = EncodedSourceUrl.canHandle(chapter.url) ?
       await this.fetchEncodedDataUrl(chapter.url, source) : await au.fetch(chapter.url, undefined, debugContext);
     if (this.contentRequestCanceled(shouldCancel)) return '';
@@ -1273,7 +1291,22 @@ export class WebBookService {
         AppStorage.setOrCreate('bookSourceStageLastError',
           `正文请求失败（HTTP ${status}）${detail ? `：${detail}` : ''}`);
       }
-      return '';
+      // 镜像/反爬站点（JS PoW 挑战门）对原生 HTTP 返回 400/401/403/406/429 等拦截码，只有真实浏览器执行
+      // 页面脚本才能通过验证。隐藏 ArkWeb 传输会执行挑战脚本并跟随验证后的跳转；成功则继续正常解析，
+      // 失败保留上方原始错误提示。forceWebView 在 au 实例上持久，后续翻页请求同样走 WebView。
+      // 404 不重试：真缺章时 WebView 只会白等几秒，对阅读体验是纯损耗。
+      if ((status === 400 || status === 401 || status === 403 || status === 406 || status === 429) &&
+        !EncodedSourceUrl.canHandle(chapter.url)) {
+        console.info('[WS] getContent blocked (HTTP', status + '), retrying via WebView transport');
+        const webResp = await au.setForceWebView(true).fetch(chapter.url, undefined, debugContext);
+        if (this.contentRequestCanceled(shouldCancel)) return '';
+        console.log('[WS] getContent WebView retry:', webResp.success, 'len:', webResp.body.length);
+        if (webResp.success && webResp.body) {
+          resp = webResp;
+          if (chapterHost) webviewTransportHosts.add(chapterHost);
+        }
+      }
+      if (!resp.success) return '';
     }
     if (!resp.body) return '';
     const ctx = new RuleContext();
@@ -1293,6 +1326,8 @@ export class WebBookService {
       const pageKey = this.urlWithoutFragment(currentResp.url || currentUrl);
       if (seenPageUrls.has(pageKey)) break;
       seenPageUrls.add(pageKey);
+      currentResp = await this.resolveCaptchaGate(au, source, currentUrl, contentRule.content,
+        currentResp, debugContext);
       if (this.requestVerificationIfNeeded(source, currentUrl, currentResp.body, currentResp.statusCode, contentRule.content)) {
         break;
       }
@@ -1303,9 +1338,14 @@ export class WebBookService {
         shouldCancel, debugContext);
       if (this.contentRequestCanceled(shouldCancel)) return '';
       if (pageData.content) {
-        totalLength += pageData.content.length;
-        if (totalLength > 8 * 1024 * 1024) break;
-        parts.push(pageData.content);
+        const segment = parts.length > 0
+          ? this.dropOverlappingImageMarkers(parts[parts.length - 1], pageData.content)
+          : pageData.content;
+        if (segment.length > 0) {
+          totalLength += segment.length;
+          if (totalLength > 8 * 1024 * 1024) break;
+          parts.push(segment);
+        }
       }
       if (!contentRule.nextContentUrl || !pageData.nextUrl) break;
       const nextKey = this.urlWithoutFragment(pageData.nextUrl);
@@ -1317,6 +1357,59 @@ export class WebBookService {
     }
     book.variable = ctx.toPersistentJson();
     return parts.join('\n\n');
+  }
+
+  private static hostOfUrl(url: string): string {
+    const match = /^https?:\/\/([^/?#]+)/i.exec(String(url || '').trim());
+    return match ? match[1].toLowerCase() : '';
+  }
+
+  private static imageMarkerKey(marker: string): string {
+    const prefix = /^https?%3A(?:%2F){2}[^%]*%2F/i.exec(marker);
+    return prefix ? marker.substring(prefix[0].length) : marker;
+  }
+
+  private dropOverlappingImageMarkers(previousPart: string, nextPart: string): string {
+    const markerRe = /\[\[LEGADO_EPUB_IMAGE:[^\]]*\]\]/g;
+    const prevTail = previousPart.match(markerRe);
+    const nextHead = nextPart.match(markerRe);
+    if (!prevTail || !nextHead || prevTail.length === 0 || nextHead.length === 0) {
+      return nextPart;
+    }
+    const maxWindow = Math.min(12, prevTail.length, nextHead.length);
+    let overlap = 0;
+    for (let k = maxWindow; k >= 1; k--) {
+      let matched = true;
+      for (let i = 0; i < k; i++) {
+        if (WebBookService.imageMarkerKey(prevTail[prevTail.length - k + i]) !==
+          WebBookService.imageMarkerKey(nextHead[i])) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        overlap = k;
+        break;
+      }
+    }
+    if (overlap === 0) {
+      return nextPart;
+    }
+    let removed = 0;
+    let cursor = 0;
+    while (removed < overlap) {
+      const start = nextPart.indexOf('[[LEGADO_EPUB_IMAGE:', cursor);
+      if (start < 0) {
+        return nextPart;
+      }
+      const end = nextPart.indexOf(']]', start);
+      if (end < 0) {
+        return nextPart;
+      }
+      cursor = end + 2;
+      removed++;
+    }
+    return nextPart.substring(cursor).replace(/^\s+/, '');
   }
 
   private async parseContentPage(source: BookSource, book: Book, chapter: BookChapter, body: string,
@@ -1444,6 +1537,32 @@ export class WebBookService {
     VerificationSupport.requestVerification(verifyUrl, `${source.bookSourceName} 验证`, source);
     console.warn('[WS] source needs browser verification:', source.bookSourceName, verifyUrl);
     return true;
+  }
+
+  /** 标准图片验证码闸门优先走端侧全自动识别并重新请求；识别失败或非验证码类挑战
+   *  原样返回当前响应，由调用处的 requestVerificationIfNeeded 回退手动 VerifyWeb。 */
+  private async resolveCaptchaGate(au: AnalyzeUrl, source: BookSource, requestUrl: string,
+    rule: string, resp: HttpResponse, debugContext: BookSourceDebugContext | null): Promise<HttpResponse> {
+    if (!VerificationSupport.shouldRequestBrowserVerification(source, resp.body, resp.statusCode, rule)) {
+      return resp;
+    }
+    let current = resp;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const solved = await AutoCaptchaFlow.trySolve(source, current.body, requestUrl);
+      if (!solved) break;
+      try {
+        current = EncodedSourceUrl.canHandle(requestUrl) ?
+          await this.fetchEncodedDataUrl(requestUrl, source) :
+          await au.fetch(requestUrl, undefined, debugContext);
+      } catch (e) {
+        console.warn('[WS] captcha gate refetch failed:', source.bookSourceName, requestUrl, e);
+        break;
+      }
+      if (!VerificationSupport.shouldRequestBrowserVerification(source, current.body, current.statusCode, rule)) {
+        break;
+      }
+    }
+    return current;
   }
 
   private isBadExtractedContent(content: string): boolean {
@@ -2246,11 +2365,9 @@ export class WebBookService {
     variables: Record<string, string> = {}, debugContext: BookSourceDebugContext | null = null): Promise<string> {
     const code = this.stageRuleCode(rawRule);
     if (!code) return '';
-    const decision = BookSourceRuntimeRouter.decide(stage, `${source.jsLib || ''}\n${code}`);
-    if (decision.runtime !== 'arkweb') {
-      AppStorage.setOrCreate('bookSourceStageLastError', `${stage} 阶段未路由到完整脚本运行层`);
-      return '';
-    }
+    // This helper has no lightweight fallback engine: every stage script routed here executes in
+    // the ArkWeb bridge. Routing scripts without full-JS markers (arrow functions, try/catch, ...)
+    // to 'legacy' used to turn them into silent empty results ("目录为空"), so run them directly.
     const runtime = BookSourceStageWebRuntime.get();
     if (!await runtime.waitUntilAvailable()) {
       AppStorage.setOrCreate('bookSourceStageLastError', `${stage} 阶段脚本运行环境未就绪`);
@@ -2356,10 +2473,22 @@ export class WebBookService {
     const tocRule = source.tocRule;
     const records: Record<string, Object>[] = [];
     const items: string[] = [];
+    const elementHtmlItems: boolean[] = [];
+    const emptyRecord: Record<string, Object> = {};
     for (const value of values) {
-      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-      records.push(value as Record<string, Object>);
-      items.push(JSON.stringify(value));
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        records.push(value as Record<string, Object>);
+        items.push(JSON.stringify(value));
+        elementHtmlItems.push(false);
+      } else if (typeof value === 'string' && value.length > 0) {
+        // java.getElements()/java.getElement() element wrappers serialize to the element's outer
+        // HTML. Field rules (chapterName/chapterUrl) evaluate against that HTML directly.
+        records.push(emptyRecord);
+        items.push(value);
+        elementHtmlItems.push(true);
+      } else {
+        continue;
+      }
       if (maxItems > 0 && items.length >= maxItems) break;
     }
     if (items.length === 0) return chapters;
@@ -2372,8 +2501,9 @@ export class WebBookService {
     fieldRequest.book = book;
     fieldRequest.stage = SourceRuntimeStage.TOC;
     fieldRequest.ownerId = `stage_toc_fields_${Date.now()}_${book.bookUrl}`;
-    fieldRequest.typedContents = records.map((record: Record<string, Object>, index: number): RuleValue => {
-      return RuleValue.jsonValue(record, items[index] || JSON.stringify(record));
+    fieldRequest.typedContents = items.map((item: string, index: number): RuleValue => {
+      return elementHtmlItems[index] ? RuleValue.fromExternal(item) :
+        RuleValue.jsonValue(records[index], item || JSON.stringify(records[index]));
     });
     fieldRequest.contents = items;
     fieldRequest.baseUrl = baseUrl;
@@ -2430,9 +2560,6 @@ export class WebBookService {
     const rawRule = source.contentRule.content || '';
     const code = this.stageRuleCode(rawRule);
     if (!code) return '';
-    const decision = BookSourceRuntimeRouter.decide(SourceRuntimeStage.CONTENT,
-      `${source.jsLib || ''}\n${code}`);
-    if (decision.runtime !== 'arkweb') return '';
     const runtime = BookSourceStageWebRuntime.get();
     if (!await runtime.waitUntilAvailable()) return '';
     let content = '';

@@ -122,6 +122,18 @@ class BookSourceCheckUiUpdate {
   detail: string = '';
 }
 
+/** 域名探测并发度。串行探测时每个失联源要吃满 15s 连接超时，几百个源能把校验拖到小时级；
+ *  32 路在飞远低于搜索链路 128 的 HTTP 上限，失联源成批并行超时，整体耗时从 O(N×超时) 降到 O(N/32×超时)。 */
+const BOOK_SOURCE_DOMAIN_PROBE_CONCURRENCY: number = 32;
+
+/** 域名探测轮次的共享游标/计数：多个 worker 按下标取活，完成后累加进度。 */
+class BookSourceDomainProbeState {
+  total: number = 0;
+  nextIndex: number = 0;
+  done: number = 0;
+  reachable: BookSource[] = [];
+}
+
 @Entry
 @Component
 struct BookSourcePage {
@@ -6822,20 +6834,42 @@ struct BookSourcePage {
   /**
    * 域名探测。不可达的书源直接记「暂时异常」并移出后续规则校验队列，
    * 避免明显是站点挂了的情况下还逐条跑搜索/发现规则浪费时间。
+   * 按 BOOK_SOURCE_DOMAIN_PROBE_CONCURRENCY 路并发执行；取消（taskSerial 变更）后 worker
+   * 在当前探测结束即退出，剩余未探测的书源不再发起请求。
    */
   async probeDomainsForCheck(targetSources: BookSource[], taskSerial: number): Promise<BookSource[]> {
-    const reachable: BookSource[] = [];
+    const state = new BookSourceDomainProbeState();
+    state.total = targetSources.length;
+    if (state.total === 0) {
+      return state.reachable;
+    }
     const timeoutMs = Math.min(20000, this.checkOptions.timeoutSeconds * 1000);
-    let index = 0;
-    for (const source of targetSources) {
-      if (taskSerial !== this.checkTaskSerial || !this.isCheckingSources) {
-        return reachable;
+    const workerCount = Math.max(1, Math.min(BOOK_SOURCE_DOMAIN_PROBE_CONCURRENCY, state.total));
+    const workers: Promise<void>[] = [];
+    for (let i = 0; i < workerCount; i++) {
+      workers.push(this.probeDomainWorkerForCheck(targetSources, state, timeoutMs, taskSerial));
+    }
+    await Promise.all(workers);
+    return state.reachable;
+  }
+
+  private async probeDomainWorkerForCheck(targetSources: BookSource[], state: BookSourceDomainProbeState,
+    timeoutMs: number, taskSerial: number): Promise<void> {
+    while (taskSerial === this.checkTaskSerial && this.isCheckingSources) {
+      const index = state.nextIndex;
+      state.nextIndex = index + 1;
+      if (index >= state.total) {
+        return;
       }
-      index++;
-      this.checkStatus = `检查域名 ${index}/${targetSources.length}：${source.bookSourceName || source.bookSourceUrl}`;
+      const source = targetSources[index];
       const probe = await BookSourceDomainCheck.probe(source, timeoutMs);
+      if (taskSerial !== this.checkTaskSerial || !this.isCheckingSources) {
+        return;
+      }
+      state.done = state.done + 1;
+      this.checkStatus = `检查域名 ${state.done}/${state.total}：${source.bookSourceName || source.bookSourceUrl}`;
       if (probe.ok) {
-        reachable.push(source);
+        state.reachable.push(source);
         continue;
       }
       source.validationStatus = BookSource.VALIDATION_TEMPORARY_ERROR;
@@ -6844,7 +6878,6 @@ struct BookSourcePage {
       this.queueCheckedSourceUiUpdate(source.bookSourceUrl, BookSource.VALIDATION_TEMPORARY_ERROR,
         `${source.bookSourceName || source.bookSourceUrl}：暂时异常（${probe.message}）`);
     }
-    return reachable;
   }
 
   /** 所有环节都没得跑时的收尾：把进度补满并落盘已产出的收据。 */

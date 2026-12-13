@@ -28,10 +28,14 @@ export struct ReaderTocChapterList {
   @Prop scrollbarThumbLength: number = 0;
   @Prop scrollbarThumbOffset: number = 0;
   @Prop viewportHeight: number = 0;
+  /** 图片下载进度版本号：递增触发可见行徽标重算（x/y → 可离线 实时刷新）。 */
+  @Prop badgeRevision: number = 0;
   scroller: Scroller = new Scroller();
   resolveGlobalIndex: (localIndex: number) => number = (localIndex: number): number => localIndex;
   chapterTitleOf: (globalIndex: number) => string = (globalIndex: number): string => '';
   titleColorOf: (chapter: BookChapter, globalIndex: number) => string = (): string => this.textColor;
+  cacheBadgeTextOf: (chapter: BookChapter, globalIndex: number, revision: number) => string =
+    (): string => '已缓存';
   onSelectChapter: (globalIndex: number) => void = (): void => {
   };
   onListScrollIndex: (start: number, end: number) => void = (): void => {
@@ -90,7 +94,7 @@ export struct ReaderTocChapterList {
                 .layoutWeight(1)
 
               if (this.showCacheBadge && chapter.cacheDate > 0) {
-                Text('已缓存')
+                Text(this.cacheBadgeTextOf(chapter, this.resolveGlobalIndex(localIndex), this.badgeRevision))
                   .fontSize(12)
                   .fontColor(this.cacheBadgeTextColor)
                   .padding({ left: 7, right: 7, top: 3, bottom: 3 })

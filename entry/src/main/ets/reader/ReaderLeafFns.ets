@@ -9,6 +9,7 @@ import fileUri from '@ohos.file.fileuri';
 import graphicsText from '@ohos.graphics.text';
 import { LocalBookService } from '../core/book/LocalBookService';
 import { ReadBookEngine } from '../core/book/ReadBookEngine';
+import { ComicImageCacheStore } from '../core/book/ComicImageCacheStore';
 import { ReaderActionMarker, ReaderActionMatch, ReaderActionData } from '../core/book/ReaderActionMarker';
 import { ReadTextSlice, ReaderPaginationResult, ReaderTextParagraph, ReaderV2HighlightRect } from '../core/reader/ReaderPageModels';
 import { ReaderCustomFontData, ReaderCustomFontItem, ReaderTxtCharsetOption } from '../core/reader/ReaderSettingsModels';
@@ -951,7 +952,18 @@ export function isReaderCommentAction(action: ReaderActionData): boolean {
 export function getReaderEpubImageUri(marker: string): string {
   const path = LocalBookService.epubImagePathFromMarker(marker);
   if (!path) return '';
-  if (/^(?:https?:|data:|file:)/i.test(path)) return path;
+  if (/^data:/i.test(path)) return path;
+  if (ComicImageCacheStore.isHttpUrl(path)) {
+    // 已预取落盘的图片直接解析为本地文件；未命中回退远程 URL，由 Image 组件在线拉取。
+    const cachedPath = ComicImageCacheStore.getCachedFilePath(path);
+    if (cachedPath) {
+      try {
+        return fileUri.getUriFromPath(cachedPath);
+      } catch (_) {
+      }
+    }
+    return path;
+  }
   try {
     return fileUri.getUriFromPath(path);
   } catch (_) {

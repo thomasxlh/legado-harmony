@@ -12,6 +12,9 @@ import { CloudSyncService } from '../../utils/CloudSyncService';
 /** 摘要逐行转换的分片大小：每读这么多行就让出一次主线程。 */
 const BOOK_SOURCE_SUMMARY_CHUNK_ROWS: number = 200;
 
+/** 规则加载（搜索/发现）逐行转换的分片大小：行内含 exploreUrl 大字段，分片比摘要更小。 */
+const BOOK_SOURCE_RULE_CHUNK_ROWS: number = 100;
+
 const BOOK_SOURCE_LOGIN_RULE_PATTERNS: string[] = [
   '%logincheck%', '%loginurl%', '%loginui%', '%book-source-login%',
   '%请先登录%', '%请先登陆%', '%需要登录%', '%需要登陆%', '%账号登录%', '%账号登陆%',
@@ -2853,14 +2856,95 @@ export class AppDatabase {
     const resultSet = await this.store.query(predicates, columns);
     const sources: BookSource[] = [];
     try {
+      let chunkRows = 0;
       while (resultSet.goToNextRow()) {
-        sources.push(this.resultSetToBookSource(resultSet, ruleScope));
+        // 启用书源可达数千行（exploreUrl 合计 ~20MB）。逐列 getString 在主线程上一次性读完
+        // 会连续阻塞 6 秒以上，被系统判成 THREAD_BLOCK_6S 直接杀进程（发现页点击「选择源」
+        // 闪退的根因）。每行只跨一次 JS/native 边界（getRow），并分片让回消息循环出帧。
+        const row: relationalStore.ValuesBucket = resultSet.getRow();
+        sources.push(this.rowToBookSource(row, ruleScope));
+        chunkRows++;
+        if (chunkRows >= BOOK_SOURCE_RULE_CHUNK_ROWS) {
+          chunkRows = 0;
+          await this.yieldToMainThread();
+        }
       }
     } finally {
       resultSet.close();
     }
     // 搜索/发现需要登录态（loginHeader/loginInfo），必须合并本机凭据。
     return await this.hydrateBookSourcesLocal(sources);
+  }
+
+  /** 把 getRow() 一次取回的行对象映射成 BookSource，字段与 resultSetToBookSource 完全一致。 */
+  private rowToBookSource(row: relationalStore.ValuesBucket, ruleScope: string = 'all'): BookSource {
+    const source = new BookSource();
+    source.bookSourceUrl = this.bucketString(row, 'bookSourceUrl');
+    source.bookSourceName = this.bucketString(row, 'bookSourceName');
+    source.bookSourceType = this.bucketLong(row, 'bookSourceType');
+    source.bookSourceGroup = this.bucketString(row, 'bookSourceGroup');
+    source.bookSourceComment = this.bucketString(row, 'bookSourceComment');
+    source.loginUrl = this.bucketString(row, 'loginUrl');
+    source.loginUi = this.bucketString(row, 'loginUi');
+    source.loginCheckJs = this.bucketString(row, 'loginCheckJs');
+    source.loginHeader = this.bucketString(row, 'loginHeader');
+    source.loginInfo = this.bucketString(row, 'loginInfo');
+    source.rawSourceJson = this.bucketString(row, 'rawSourceJson');
+    source.bookUrlPattern = this.bucketString(row, 'bookUrlPattern');
+    source.searchUrl = this.bucketString(row, 'searchUrl');
+    source.exploreUrl = this.bucketString(row, 'exploreUrl');
+    source.jsLib = this.bucketString(row, 'jsLib');
+    source.header = this.bucketString(row, 'header');
+    if (ruleScope === 'all') {
+      try {
+        source.bookListRule = JSON.parse(this.bucketString(row, 'bookListRule'));
+      } catch (e) {}
+    }
+    if (ruleScope === 'all' || ruleScope === 'search' || ruleScope === 'explore') {
+      try {
+        source.searchRule = JSON.parse(this.bucketString(row, 'searchRule'));
+      } catch (e) {}
+    }
+    if (ruleScope === 'all' || ruleScope === 'explore') {
+      try {
+        const parsed = JSON.parse(this.bucketString(row, 'exploreRule')) as Object;
+        if (parsed && !Array.isArray(parsed)) source.exploreRule = parsed as ExploreRule;
+      } catch (e) {}
+    }
+    if (ruleScope === 'all') {
+      try {
+        source.bookInfoRule = JSON.parse(this.bucketString(row, 'bookInfoRule'));
+      } catch (e) {}
+      try {
+        const parsed = JSON.parse(this.bucketString(row, 'tocRule')) as Object;
+        if (parsed && !Array.isArray(parsed)) source.tocRule = parsed as TocRule;
+        source.tocRule.nextTocUrl = source.tocRule.nextTocUrl || '';
+      } catch (e) {}
+      try {
+        const parsed = JSON.parse(this.bucketString(row, 'contentRule')) as Object;
+        if (parsed && !Array.isArray(parsed)) source.contentRule = parsed as ContentRule;
+        source.contentRule.sourceRegex = source.contentRule.sourceRegex || '';
+        source.contentRule.nextContentUrl = source.contentRule.nextContentUrl || '';
+        source.contentRule.imageDecode = source.contentRule.imageDecode || '';
+      } catch (e) {}
+    }
+    source.variableComment = this.bucketString(row, 'variableComment');
+    source.variable = this.bucketString(row, 'variable');
+    source.lastUpdateTime = this.bucketLong(row, 'lastUpdateTime');
+    source.respondTime = this.bucketLong(row, 'respondTime', 180000);
+    source.customOrder = this.bucketLong(row, 'customOrder');
+    source.customButton = this.bucketLong(row, 'customButton') === 1;
+    source.eventListener = this.bucketLong(row, 'eventListener') === 1;
+    source.isPinned = this.bucketLong(row, 'isPinned') === 1;
+    source.enabled = this.bucketLong(row, 'enabled') === 1;
+    source.isLocked = this.bucketLong(row, 'isLocked') === 1;
+    source.enabledExplore = this.bucketLong(row, 'enabledExplore') === 1;
+    source.validationStatus = this.normalizeBookSourceValidationStatus(
+      this.bucketLong(row, 'validationStatus'));
+    source.weight = this.bucketLong(row, 'weight');
+    source.concurrentRate = this.bucketString(row, 'concurrentRate');
+    source.enabledCookieJar = this.bucketLong(row, 'enabledCookieJar', 1) === 1;
+    return source;
   }
 
   async searchBookSources(keyword: string): Promise<BookSource[]> {

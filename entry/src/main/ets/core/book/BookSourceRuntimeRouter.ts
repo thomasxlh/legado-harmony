@@ -56,7 +56,7 @@ export class BookSourceRuntimeRouter {
   ];
 
   private static readonly FULL_JAVA_METHODS: string[] = [
-    'ajax', 'ajaxAll', 'post', 'put', 'get', 'getString', 'getStringList', 'getElement',
+    'ajax', 'ajaxAll', 'post', 'put', 'get', 'getString', 'getStringList', 'getElement', 'getElements',
     'setContent', 'toast', 'longToast',
     'startBrowser', 'startBrowserAwait',
     'startBrowserDp', 'showBrowser', 'showReadingBrowser', 'open', 'openUrl',

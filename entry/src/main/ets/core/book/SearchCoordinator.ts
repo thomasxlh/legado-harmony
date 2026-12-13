@@ -25,6 +25,7 @@ import { MainThreadParseGate } from '../concurrency/MainThreadParseGate';
 import { QuickJsObservationContext } from '../script/QuickJsRuntimeStatus';
 import { RuleExecutionTarget, RuleValue } from '../rule/RuleValue';
 import { BookSourceDebugContext } from './BookSourceDebugModels';
+import { AutoCaptchaFlow } from '../ai/AutoCaptchaFlow';
 
 export interface SearchProgress {
   done: number;
@@ -460,7 +461,7 @@ export class SearchCoordinator {
       if (ENABLE_SEARCH_DEBUG_LOG) {
         console.log('[SC] search source:', source.bookSourceName);
       }
-      const resp: HttpResponse = EncodedSourceUrl.canHandle(urlTemplate) ?
+      let resp: HttpResponse = EncodedSourceUrl.canHandle(urlTemplate) ?
         await this.fetchEncodedDataUrl(urlTemplate, source, responseLimit, attemptHttp) :
           await au.fetch(urlTemplate, responseLimit, debugContext || null);
       if (debugContext) debugContext.setOutput('searchUrl', urlTemplate);
@@ -474,6 +475,22 @@ export class SearchCoordinator {
 
       if (ENABLE_SEARCH_DEBUG_LOG) {
         console.log('[SC] response:', source.bookSourceName, resp.statusCode, 'len:', resp.body?.length || 0);
+      }
+      if (VerificationSupport.shouldRequestBrowserVerification(source, resp.body, resp.statusCode, source.searchUrl)) {
+        // 标准图片验证码闸门优先走端侧全自动识别提交；识别失败或非验证码类
+        // 挑战（Cloudflare JS 等）保持原有手动 VerifyWeb 流程兜底。
+        for (let autoAttempt = 0; autoAttempt < 2; autoAttempt++) {
+          if (this.cancelled) {
+            return this.sourceResult([], BookSource.VALIDATION_TEMPORARY_ERROR, '校验已取消');
+          }
+          const autoSolved = await AutoCaptchaFlow.trySolve(source, resp.body, urlTemplate);
+          if (!autoSolved) break;
+          resp = await au.fetch(urlTemplate, responseLimit, debugContext || null);
+          if (!VerificationSupport.shouldRequestBrowserVerification(source, resp.body, resp.statusCode,
+            source.searchUrl)) {
+            break;
+          }
+        }
       }
       if (VerificationSupport.shouldRequestBrowserVerification(source, resp.body, resp.statusCode, source.searchUrl)) {
         const verifyUrl = VerificationSupport.pickVerificationUrl(source, urlTemplate, source.searchUrl);
