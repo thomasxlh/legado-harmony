@@ -12,11 +12,11 @@ import {
   importUrlHost,
   isValidSourceJson,
   stripBom,
-  parseImportedSourcesFromJson,
   SOURCE_IMPORT_FILE_LIMIT_BYTES,
   SOURCE_IMPORT_TIMEOUT_MS,
   SOURCE_IMPORT_TRANSFER_TIMEOUT_MS
 } from './BookSourceJsonCodec';
+import { BookSourceParseTaskRunner, rehydrateParsedBookSources } from '../concurrency/BookSourceParseTask';
 import { ImportedReplaceRule, ReplaceRuleImport, ReplaceRuleImportResult } from '../rule/ReplaceRuleImport';
 import { ReaderReplaceRule, ReaderReplaceRuleStore } from '../../utils/ReaderReplaceRuleStore';
 import {
@@ -192,8 +192,7 @@ export class RuleSubscriptionSync {
       file = await fs.open(path, fs.OpenMode.READ_ONLY);
       const buffer = new ArrayBuffer(stat.size);
       await fs.read(file.fd, buffer, { offset: 0, length: stat.size });
-      return stripBom(util.TextDecoder.create('utf-8')
-        .decodeWithStream(new Uint8Array(buffer), { stream: false }));
+      return stripBom(util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buffer)));
     } finally {
       if (file) await fs.close(file);
     }
@@ -216,7 +215,14 @@ export class RuleSubscriptionSync {
     }
     let remote: BookSource[] = [];
     try {
-      remote = parseImportedSourcesFromJson(content);
+      // 整包 parse 在 taskpool 子线程完成，主线程分块回填，大订阅包不再阻塞 UI。
+      const outcome = await BookSourceParseTaskRunner.parseBody(content);
+      if (outcome.parseError) {
+        result.status = RuleSubscriptionSyncStatus.Error;
+        result.message = '订阅内容不是有效的书源 JSON';
+        return result;
+      }
+      remote = await rehydrateParsedBookSources(outcome.rawSources);
     } catch (error) {
       result.status = RuleSubscriptionSyncStatus.Error;
       result.message = '订阅内容不是有效的书源 JSON';

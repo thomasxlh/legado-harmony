@@ -8,7 +8,7 @@ import { BookSource, SearchRule, ExploreRule, BookInfoRule, TocRule, ContentRule
  * 管理页保留同名方法并转调这里，避免调用点大改。
  */
 
-export const SOURCE_IMPORT_FILE_LIMIT_BYTES: number = 25 * 1024 * 1024;
+export const SOURCE_IMPORT_FILE_LIMIT_BYTES: number = 100 * 1024 * 1024;
 export const SOURCE_IMPORT_TIMEOUT_MS: number = 20000;
 /**
  * 大文件传输预算：共享书源包动辄 5-10MB，弱网下 20s 内根本下不完，
@@ -119,6 +119,19 @@ export function importUrlCandidates(url: string): string[] {
 
 /** 解析书源 JSON：根可以是数组、`{value: []}` 或单个书源对象；按 URL 去重且后者覆盖前者。 */
 export function parseImportedSourcesFromJson(json: string): BookSource[] {
+  const sources: BookSource[] = [];
+  const rawJsons = collectRawSourceJsons(json);
+  for (const rawJson of rawJsons) {
+    sources.push(parseBookSourceJson(JSON.parse(rawJson) as Record<string, Object>, rawJson));
+  }
+  return sources;
+}
+
+/**
+ * 与 parseImportedSourcesFromJson 同一套外壳解析与 URL 去重，但只产出每条书源的
+ * 原始 JSON 串。子线程解析任务跨线程只回传字符串数组，主线程再按需重建 BookSource。
+ */
+export function collectRawSourceJsons(json: string): string[] {
   const parsed: Object = JSON.parse(stripBom(json));
   let items: Record<string, Object>[] = [];
   if (Array.isArray(parsed)) {
@@ -131,24 +144,24 @@ export function parseImportedSourcesFromJson(json: string): BookSource[] {
       items = [obj];
     }
   }
-  const sources: BookSource[] = [];
+  const rawJsons: string[] = [];
   const indexByUrl = new Map<string, number>();
   for (const item of items) {
-    const source = parseBookSourceJson(item);
-    if (source.bookSourceUrl) {
-      const existingIndex = indexByUrl.get(source.bookSourceUrl);
-      if (existingIndex !== undefined) {
-        sources[existingIndex] = source;
-      } else {
-        indexByUrl.set(source.bookSourceUrl, sources.length);
-        sources.push(source);
-      }
+    const url = item['bookSourceUrl'] as string;
+    if (!url) continue;
+    const rawJson = JSON.stringify(item);
+    const existingIndex = indexByUrl.get(url);
+    if (existingIndex !== undefined) {
+      rawJsons[existingIndex] = rawJson;
+    } else {
+      indexByUrl.set(url, rawJsons.length);
+      rawJsons.push(rawJson);
     }
   }
-  return sources;
+  return rawJsons;
 }
 
-export function parseBookSourceJson(obj: Record<string, Object>): BookSource {
+export function parseBookSourceJson(obj: Record<string, Object>, precomputedRawJson: string = ''): BookSource {
   const source = new BookSource();
   source.bookSourceUrl = obj['bookSourceUrl'] as string || '';
   source.bookSourceName = obj['bookSourceName'] as string || '';
@@ -160,7 +173,7 @@ export function parseBookSourceJson(obj: Record<string, Object>): BookSource {
   source.loginCheckJs = obj['loginCheckJs'] as string || '';
   source.loginHeader = obj['loginHeader'] as string || '';
   source.loginInfo = String(obj['loginInfo'] || '');
-  source.rawSourceJson = JSON.stringify(obj);
+  source.rawSourceJson = precomputedRawJson || JSON.stringify(obj);
   source.bookUrlPattern = obj['bookUrlPattern'] as string || '';
   source.searchUrl = obj['searchUrl'] as string || '';
   source.exploreUrl = obj['exploreUrl'] as string || '';

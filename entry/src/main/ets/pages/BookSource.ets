@@ -1,5 +1,5 @@
 import { router, promptAction } from '@kit.ArkUI';
-import { BookSource, SearchBook, BookListRule, SearchRule, ExploreRule, BookInfoRule, TocRule, ContentRule } from '../model/data/Book';
+import { BookSource, SearchBook, BookListRule } from '../model/data/Book';
 import { AppDatabase, BookSourceImportBatchResult } from '../model/data/AppDatabase';
 import { HttpClient, HttpResponse } from '../core/http/HttpClient';
 import { RawHttpTextClient } from '../core/http/RawHttpTextClient';
@@ -54,8 +54,11 @@ import {
   ExploreReadingValidator
 } from '../core/book/ExploreReadingValidator';
 import { HdsFeedback } from '../utils/HdsFeedback';
+import { BookSourceParseTaskRunner, rehydrateParsedBookSources } from '../core/concurrency/BookSourceParseTask';
 
-const BOOK_SOURCE_IMPORT_FILE_LIMIT_BYTES = 25 * 1024 * 1024;
+const BOOK_SOURCE_IMPORT_FILE_LIMIT_BYTES = 100 * 1024 * 1024;
+// 文件导入支持一次多选；单文件仍受 BOOK_SOURCE_IMPORT_FILE_LIMIT_BYTES 限制。
+const BOOK_SOURCE_IMPORT_FILE_MAX_COUNT = 100;
 const BOOK_SOURCE_IMPORT_TIMEOUT_MS = 20000;
 // 大书源包（5-10MB）弱网传输预算：连接仍 20s 快速失败，读取/下载等待放宽到 60s。
 const BOOK_SOURCE_IMPORT_TRANSFER_TIMEOUT_MS = 60000;
@@ -6982,7 +6985,7 @@ struct BookSourcePage {
   async importFromFile() {
     try {
       const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
-      options.maxSelectNumber = 1;
+      options.maxSelectNumber = BOOK_SOURCE_IMPORT_FILE_MAX_COUNT;
       options.fileSuffixFilters = ['JSON|.json', '文本|.txt'];
       const pickerResult: Array<string> = await new picker.DocumentViewPicker().select(options);
 
@@ -6991,12 +6994,7 @@ struct BookSourcePage {
       }
 
       this.isImporting = true;
-      const content = await this.readTextFile(pickerResult[0]);
-      if (!content.trim()) {
-        HdsFeedback.showToast('文件内容为空');
-        return;
-      }
-      await this.importSourcesFromJson(content);
+      await this.importSourcesFromFiles(pickerResult);
     } catch (e) {
       console.error('从文件导入失败:', e);
       const errMsg = this.importErrorMessage(e as Object);
@@ -7004,6 +7002,25 @@ struct BookSourcePage {
     } finally {
       this.isImporting = false;
     }
+  }
+
+  /**
+   * 多文件导入：读取与解析（含整包 JSON.parse、逐条序列化）在 taskpool 子线程完成，
+   * 主线程只分块重建 BookSource。按 bookSourceUrl 跨文件去重后合并进同一次导入；
+   * 单个文件读取或解析失败不影响其余文件；全部失败时抛出最后一次错误。
+   */
+  async importSourcesFromFiles(paths: string[]): Promise<void> {
+    const outcome = await BookSourceParseTaskRunner.parseFiles(paths, BOOK_SOURCE_IMPORT_FILE_LIMIT_BYTES);
+    if (outcome.rawSources.length === 0) {
+      const lastFailure = outcome.failures.length > 0 ? outcome.failures[outcome.failures.length - 1].error : '';
+      throw new Error(lastFailure || '未找到有效的书源');
+    }
+    if (outcome.failures.length > 0) {
+      const lastFailure = outcome.failures[outcome.failures.length - 1];
+      HdsFeedback.showToast(`已跳过 ${outcome.failures.length} 个无法导入的文件: ${lastFailure.error}`);
+    }
+    const merged = await rehydrateParsedBookSources(outcome.rawSources);
+    await this.importParsedSources(merged);
   }
 
   async handlePendingBookSourceImport(): Promise<void> {
@@ -7160,13 +7177,13 @@ struct BookSourcePage {
         return '';
       }
       if (stat.size > BOOK_SOURCE_IMPORT_FILE_LIMIT_BYTES) {
-        throw new Error('文件过大，请选择 25MB 以内的书源文件');
+        throw new Error(`文件过大，请选择 ${BOOK_SOURCE_IMPORT_FILE_LIMIT_BYTES / (1024 * 1024)}MB 以内的书源文件`);
       }
 
       file = await fs.open(filePath, fs.OpenMode.READ_ONLY);
       const buffer = new ArrayBuffer(stat.size);
       await fs.read(file.fd, buffer, { offset: 0, length: stat.size });
-      const text = util.TextDecoder.create('utf-8').decodeWithStream(new Uint8Array(buffer), { stream: false });
+      const text = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buffer));
       return this.stripJsonBom(text);
     } finally {
       if (file) {
@@ -7375,7 +7392,8 @@ struct BookSourcePage {
         this.webImportDownloadItem = item;
         const totalBytes = item.getTotalBytes();
         if (totalBytes > BOOK_SOURCE_IMPORT_FILE_LIMIT_BYTES) {
-          this.finishWebImport('', '浏览器下载文件过大，请使用 25MB 以内的书源文件');
+          this.finishWebImport('',
+            `浏览器下载文件过大，请使用 ${BOOK_SOURCE_IMPORT_FILE_LIMIT_BYTES / (1024 * 1024)}MB 以内的书源文件`);
           return;
         }
         try {
@@ -7624,62 +7642,41 @@ struct BookSourcePage {
     return !!text && !text.includes('[object object]') && text !== 'object object' && text !== '{}';
   }
 
-  parseImportedSourcesFromJson(json: string): BookSource[] {
-    const parsed: Object = JSON.parse(json);
-    let items: Record<string, Object>[] = [];
-    if (Array.isArray(parsed)) {
-      items = parsed as Record<string, Object>[];
-    } else if (typeof parsed === 'object') {
-      const obj = parsed as Record<string, Object>;
-      if (Array.isArray(obj['value'])) {
-        items = obj['value'] as Record<string, Object>[];
-      } else if (obj['bookSourceUrl']) {
-        items = [obj];
-      }
-    }
-    const sources: BookSource[] = [];
-    const indexByUrl = new Map<string, number>();
-    for (const item of items) {
-      const source = this.parseBookSource(item);
-      if (source.bookSourceUrl) {
-        const existingIndex = indexByUrl.get(source.bookSourceUrl);
-        if (existingIndex !== undefined) {
-          sources[existingIndex] = source;
-        } else {
-          indexByUrl.set(source.bookSourceUrl, sources.length);
-          sources.push(source);
-        }
-      }
-    }
-    return sources;
-  }
-
   async importSourcesFromJson(json: string) {
     try {
       console.log('开始解析JSON，长度:', json.length);
-      const sources = this.parseImportedSourcesFromJson(json);
+      // 整包 parse 在 taskpool 子线程完成，主线程只做分块回填，大包不再阻塞 UI。
+      const outcome = await BookSourceParseTaskRunner.parseBody(json);
+      if (outcome.parseError) {
+        throw new Error(outcome.parseError);
+      }
+      const sources = await rehydrateParsedBookSources(outcome.rawSources);
       console.log('解析到书源数量:', sources.length);
-
-      if (sources.length === 0) {
-        HdsFeedback.showToast('未找到有效的书源');
-        return;
-      }
-
-      // Multiple sources require an explicit choice so a large import does not
-      // unexpectedly add every source to the local database.
-      if (sources.length > 1) {
-        this.pendingImportSources = sources;
-        this.selectedImportSourceUrls = sources.map((source: BookSource) => source.bookSourceUrl);
-        this.openImportSourceSelectionDialog();
-        return;
-      }
-
-      await this.persistImportedSources(sources);
+      await this.importParsedSources(sources);
     } catch (e) {
       console.error('解析书源失败:', e);
       const errMsg = this.importErrorMessage(e as Object);
       HdsFeedback.showToast(`书源格式错误: ${errMsg}`);
     }
+  }
+
+  /** 解析后的统一入口：多书源弹选择面板，单书源直接写入。 */
+  async importParsedSources(sources: BookSource[]): Promise<void> {
+    if (sources.length === 0) {
+      HdsFeedback.showToast('未找到有效的书源');
+      return;
+    }
+
+    // Multiple sources require an explicit choice so a large import does not
+    // unexpectedly add every source to the local database.
+    if (sources.length > 1) {
+      this.pendingImportSources = sources;
+      this.selectedImportSourceUrls = sources.map((source: BookSource) => source.bookSourceUrl);
+      this.openImportSourceSelectionDialog();
+      return;
+    }
+
+    await this.persistImportedSources(sources);
   }
 
   async persistImportedSources(sources: BookSource[]): Promise<void> {
@@ -7793,109 +7790,6 @@ struct BookSourcePage {
     }
   }
 
-  parseBookSource(obj: Record<string, Object>): BookSource {
-    const source = new BookSource();
-    source.bookSourceUrl = obj['bookSourceUrl'] as string || '';
-    source.bookSourceName = obj['bookSourceName'] as string || '';
-    source.bookSourceType = Number(obj['bookSourceType'] || 0);
-    source.bookSourceGroup = obj['bookSourceGroup'] as string || '';
-    source.bookSourceComment = obj['bookSourceComment'] as string || '';
-    source.loginUrl = obj['loginUrl'] as string || '';
-    source.loginUi = obj['loginUi'] as string || '';
-    source.loginCheckJs = obj['loginCheckJs'] as string || '';
-    source.loginHeader = obj['loginHeader'] as string || '';
-    source.loginInfo = String(obj['loginInfo'] || '');
-    source.rawSourceJson = JSON.stringify(obj);
-    source.bookUrlPattern = obj['bookUrlPattern'] as string || '';
-    source.searchUrl = obj['searchUrl'] as string || '';
-    source.exploreUrl = obj['exploreUrl'] as string || '';
-    source.jsLib = obj['jsLib'] as string || '';
-    source.header = obj['header'] as string || '';
-    source.variableComment = obj['variableComment'] as string || '';
-    source.variable = obj['variable'] as string || '';
-    source.enabledCookieJar = obj['enabledCookieJar'] !== false;
-    source.enabled = obj['enabled'] !== false;
-    source.enabledExplore = obj['enabledExplore'] !== false;
-    source.isPinned = obj['isPinned'] === true;
-    source.isLocked = obj['isLocked'] === true || obj['locked'] === true;
-    source.weight = (obj['weight'] as number) || 0;
-    source.concurrentRate = obj['concurrentRate'] as string || '';
-    source.lastUpdateTime = Number(obj['lastUpdateTime'] || Date.now());
-    if (!Number.isFinite(source.lastUpdateTime)) source.lastUpdateTime = Date.now();
-    source.respondTime = Number(obj['respondTime'] || 180000);
-    if (!Number.isFinite(source.respondTime)) source.respondTime = 180000;
-    source.customOrder = Math.floor(Number(obj['customOrder'] || 0));
-    source.customButton = obj['customButton'] === true;
-    source.eventListener = obj['eventListener'] === true;
-
-    // 解析 searchRule (ruleSearch)
-    const ruleSearch = obj['ruleSearch'];
-    if (ruleSearch && typeof ruleSearch === 'string') {
-      const fields = this.parseCompactRule(ruleSearch as string);
-      const rule = new SearchRule();
-      this.applyRuleToSearchRule(fields, rule);
-      source.searchRule = rule;
-    } else if (ruleSearch && typeof ruleSearch === 'object') {
-      source.searchRule = ruleSearch as SearchRule;
-    } else if (obj['searchRule'] && typeof obj['searchRule'] === 'object') {
-      source.searchRule = obj['searchRule'] as SearchRule;
-    }
-
-    // 解析 exploreRule (ruleExplore)
-    const ruleExplore = obj['ruleExplore'];
-    if (ruleExplore && typeof ruleExplore === 'string') {
-      const fields = this.parseCompactRule(ruleExplore as string);
-      const rule = new ExploreRule();
-      this.applyRuleToSearchRule(fields, rule);
-      source.exploreRule = rule;
-    } else if (ruleExplore && typeof ruleExplore === 'object' && !Array.isArray(ruleExplore)) {
-      source.exploreRule = ruleExplore as ExploreRule;
-    } else if (obj['exploreRule'] && typeof obj['exploreRule'] === 'object') {
-      source.exploreRule = obj['exploreRule'] as ExploreRule;
-    }
-
-    // 解析 bookInfoRule (ruleBookInfo)
-    const ruleBookInfo = obj['ruleBookInfo'];
-    if (ruleBookInfo && typeof ruleBookInfo === 'string') {
-      const fields = this.parseCompactRule(ruleBookInfo as string);
-      const rule = new BookInfoRule();
-      this.applyRuleToBookInfoRule(fields, rule);
-      source.bookInfoRule = rule;
-    } else if (ruleBookInfo && typeof ruleBookInfo === 'object') {
-      source.bookInfoRule = ruleBookInfo as BookInfoRule;
-    } else if (obj['bookInfoRule'] && typeof obj['bookInfoRule'] === 'object') {
-      source.bookInfoRule = obj['bookInfoRule'] as BookInfoRule;
-    }
-
-    // 解析 tocRule (ruleToc)
-    const ruleToc = obj['ruleToc'];
-    if (ruleToc && typeof ruleToc === 'string') {
-      const fields = this.parseCompactRule(ruleToc as string);
-      const rule = new TocRule();
-      this.applyRuleToTocRule(fields, rule);
-      source.tocRule = rule;
-    } else if (ruleToc && typeof ruleToc === 'object') {
-      source.tocRule = ruleToc as TocRule;
-    } else if (obj['tocRule'] && typeof obj['tocRule'] === 'object') {
-      source.tocRule = obj['tocRule'] as TocRule;
-    }
-
-    // 解析 contentRule (ruleContent)
-    const ruleContent = obj['ruleContent'];
-    if (ruleContent && typeof ruleContent === 'string') {
-      const fields = this.parseCompactRule(ruleContent as string);
-      const rule = new ContentRule();
-      this.applyRuleToContentRule(fields, rule);
-      source.contentRule = rule;
-    } else if (ruleContent && typeof ruleContent === 'object') {
-      source.contentRule = ruleContent as ContentRule;
-    } else if (obj['contentRule'] && typeof obj['contentRule'] === 'object') {
-      source.contentRule = obj['contentRule'] as ContentRule;
-    }
-
-    return source;
-  }
-
   verifyImportedBookSource(actual: BookSource, expected: BookSource): boolean {
     return actual.rawSourceJson === expected.rawSourceJson &&
       actual.jsLib === expected.jsLib &&
@@ -7921,160 +7815,5 @@ struct BookSourcePage {
       if (JSON.stringify(actualRecord[key]) !== JSON.stringify(expectedRecord[key])) return false;
     }
     return true;
-  }
-
-  parseCompactRule(ruleStr: string): Record<string, string> {
-    const result: Record<string, string> = {};
-
-    let content = ruleStr.trim();
-    if (content.startsWith('@{')) {
-      content = content.substring(2);
-    }
-    if (content.endsWith('}')) {
-      content = content.substring(0, content.length - 1);
-    }
-
-    let depth = 0;
-    let inString = false;
-    let stringChar = '';
-    let inJsValue = false; // 是否在 @js: 值内部
-
-    const pairs: string[] = [];
-    let current = '';
-
-    for (let i = 0; i < content.length; i++) {
-      const ch = content[i];
-
-      if (inString) {
-        current += ch;
-        if (ch === '\\') {
-          i++;
-          if (i < content.length) current += content[i];
-        } else if (ch === stringChar) {
-          inString = false;
-        }
-        continue;
-      }
-
-      if (ch === '"' || ch === "'") {
-        inString = true;
-        stringChar = ch;
-        current += ch;
-        continue;
-      }
-
-      if (ch === '(' || ch === '[' || ch === '{') {
-        depth++;
-        current += ch;
-        continue;
-      }
-
-      if (ch === ')' || ch === ']' || ch === '}') {
-        if (depth > 0) depth--;
-        current += ch;
-        continue;
-      }
-
-      // 检测当前是否在 @js: 值中（值以 @js: 开头时禁用分号拆分）
-      if (!inJsValue && current.trim().includes('=@js:')) {
-        inJsValue = true;
-      }
-
-      // 在非 @js: 值中，分号且深度为0时作为分隔符
-      if (ch === ';' && depth === 0 && !inJsValue) {
-        pairs.push(current.trim());
-        current = '';
-        continue;
-      }
-
-      // 在 @js: 值中，分号+换行可能表示新字段开始
-      if (ch === ';' && depth === 0 && inJsValue) {
-        // 检查后续是否是新字段: ;\s*keyword=
-        const rest = content.substring(i + 1);
-        const nextFieldMatch = rest.match(/^\s*(\w+)=/);
-        if (nextFieldMatch) {
-          // 是新字段开始，结束当前 @js: 值
-          pairs.push(current.trim());
-          current = '';
-          inJsValue = false;
-          // 跳过空白
-          while (i + 1 < content.length && (content[i + 1] === ' ' || content[i + 1] === '\n' || content[i + 1] === '\r')) {
-            i++;
-          }
-          continue;
-        }
-      }
-
-      current += ch;
-    }
-
-    if (current.trim()) {
-      pairs.push(current.trim());
-    }
-
-    for (const pair of pairs) {
-      const eqIdx = pair.indexOf('=');
-      if (eqIdx > 0) {
-        const field = pair.substring(0, eqIdx).trim();
-        let value = pair.substring(eqIdx + 1).trim();
-
-        if ((value.startsWith('"') && value.endsWith('"')) ||
-          (value.startsWith("'") && value.endsWith("'"))) {
-          value = value.substring(1, value.length - 1);
-        }
-
-        result[field] = value;
-      }
-    }
-
-    return result;
-  }
-
-  applyRuleToSearchRule(fields: Record<string, string>, rule: SearchRule): void {
-    rule.bookList = fields['bookList'] || fields['booklist'] || '';
-    rule.name = fields['name'] || '';
-    rule.author = fields['author'] || '';
-    rule.coverUrl = fields['coverUrl'] || '';
-    rule.intro = fields['intro'] || fields['desc'] || '';
-    rule.kind = fields['kind'] || '';
-    rule.status = fields['status'] || '';
-    rule.lastChapter = fields['lastChapter'] || fields['lastchapter'] || '';
-    rule.bookUrl = fields['bookUrl'] || fields['bookurl'] || '';
-    rule.wordCount = fields['wordCount'] || fields['wordcount'] || '';
-  }
-
-  applyRuleToTocRule(fields: Record<string, string>, rule: TocRule): void {
-    rule.chapterList = fields['chapterList'] || fields['chapterlist'] || '';
-    rule.chapterName = fields['chapterName'] || fields['chaptername'] || '';
-    rule.chapterUrl = fields['chapterUrl'] || fields['chapterurl'] || '';
-    rule.nextTocUrl = fields['nextTocUrl'] || fields['nexttocurl'] || '';
-    rule.isVip = fields['isVip'] || fields['isvip'] || '';
-    rule.isPay = fields['isPay'] || fields['ispay'] || '';
-    rule.updateTime = fields['updateTime'] || fields['updatetime'] || '';
-  }
-
-  applyRuleToContentRule(fields: Record<string, string>, rule: ContentRule): void {
-    rule.content = fields['content'] || '';
-    rule.title = fields['title'] || '';
-    rule.images = fields['images'] || '';
-    rule.sourceRegex = fields['sourceRegex'] || fields['sourceregex'] || '';
-    rule.nextContentUrl = fields['nextContentUrl'] || fields['nextcontenturl'] || '';
-    rule.replaceRegex = fields['replaceRegex'] || fields['replaceregex'] || '';
-    rule.imageDecode = fields['imageDecode'] || fields['imagedecode'] || '';
-    rule.imageStyle = fields['imageStyle'] || fields['imagestyle'] || '';
-    rule.payAction = fields['payAction'] || fields['payaction'] || '';
-  }
-
-  applyRuleToBookInfoRule(fields: Record<string, string>, rule: BookInfoRule): void {
-    rule.init = fields['init'] || '';
-    rule.name = fields['name'] || '';
-    rule.author = fields['author'] || '';
-    rule.coverUrl = fields['coverUrl'] || '';
-    rule.intro = fields['intro'] || fields['desc'] || '';
-    rule.kind = fields['kind'] || '';
-    rule.lastChapter = fields['lastChapter'] || fields['lastchapter'] || '';
-    rule.wordCount = fields['wordCount'] || fields['wordcount'] || '';
-    rule.updateTime = fields['updateTime'] || fields['updatetime'] || '';
-    rule.tocUrl = fields['tocUrl'] || fields['tocurl'] || '';
   }
 }
